@@ -106,7 +106,13 @@ final class ProviderRegistry implements AutoCloseable {
             // for a player-sized request, and a row's request never owns the palette.
             boolean ownsPalette = ownsPalette(targetPx);
             android.graphics.Bitmap cached = cache.memoryHit(identity);
-            if (cached != null && cached.getWidth() < minSide(targetPx)) cached = null;
+            if (cached != null) {
+                int cachedSide = Math.max(cached.getWidth(), cached.getHeight());
+                int wantedSide = minSide(targetPx);
+                if (cachedSide < wantedSide && cachedSide < cache.sourceSide(identity)) {
+                    cached = null;
+                }
+            }
             if (cached != null) {
                 android.util.Log.d("TunefoldPerf", "event=artwork_memory_hit");
                 if (ownsPalette) applyDerivedAccent(cached);
@@ -117,8 +123,9 @@ final class ProviderRegistry implements AutoCloseable {
             if (file != null) track.artworkCachePath = file.getAbsolutePath();
             int target = Math.max(DesignTokens.dp(DesignTokens.ARTWORK_THUMB),
                     Math.min(targetPx, DesignTokens.ARTWORK_DECODE_MAX_PX));
-            android.graphics.Bitmap bitmap = file == null ? null : decodeArtwork(file, target);
-            if (bitmap != null) cache.rememberDecoded(identity, bitmap);
+            DecodedArtwork decoded = file == null ? null : decodeArtwork(file, target);
+            android.graphics.Bitmap bitmap = decoded == null ? null : decoded.bitmap;
+            if (bitmap != null) cache.rememberDecoded(identity, bitmap, decoded.sourceSide);
             android.util.Log.i("TunefoldPerf", "event=artwork_cache_"
                     + (file == null ? "miss" : "ready") + " px=" + target
                     + " elapsed_ms="
@@ -383,26 +390,49 @@ final class ProviderRegistry implements AutoCloseable {
         });
     }
 
+    private static final class DecodedArtwork {
+        final android.graphics.Bitmap bitmap;
+        final int sourceSide;
+
+        DecodedArtwork(android.graphics.Bitmap bitmap, int sourceSide) {
+            this.bitmap = bitmap;
+            this.sourceSide = sourceSide;
+        }
+    }
+
     /**
      * Decodes a cover no larger than {@code targetPx} on its long side.
      *
      * <p>Two passes: the first reads only the bounds, so the second can pick an
      * {@code inSampleSize} from the real dimensions instead of allocating a full
-     * size bitmap and throwing it away. The sample is a power of two, which is all
-     * {@code inSampleSize} can express; the remaining scale happens once, in the
-     * hardware pipeline, when the view draws it.
+     * size bitmap and throwing it away. The sample stays at or above the target,
+     * then a single exact scale removes the power-of-two remainder so a decoded
+     * cover is never smaller than the caller asked for.
      */
-    private static android.graphics.Bitmap decodeArtwork(java.io.File file, int targetPx) {
+    private static DecodedArtwork decodeArtwork(java.io.File file, int targetPx) {
         android.graphics.BitmapFactory.Options bounds = new android.graphics.BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;
         android.graphics.BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
-        int longest = Math.max(bounds.outWidth, bounds.outHeight);
+        int sourceSide = Math.max(bounds.outWidth, bounds.outHeight);
         int sample = 1;
-        while (longest / sample > targetPx) sample *= 2;
+        while (sourceSide / (sample * 2) >= targetPx) sample *= 2;
         android.graphics.BitmapFactory.Options options = new android.graphics.BitmapFactory.Options();
         options.inSampleSize = sample;
-        return android.graphics.BitmapFactory.decodeFile(file.getAbsolutePath(), options);
+        android.graphics.Bitmap decoded =
+                android.graphics.BitmapFactory.decodeFile(file.getAbsolutePath(), options);
+        if (decoded == null) return null;
+        int longest = Math.max(decoded.getWidth(), decoded.getHeight());
+        if (longest > targetPx) {
+            float scale = targetPx / (float) longest;
+            int width = Math.max(1, Math.round(decoded.getWidth() * scale));
+            int height = Math.max(1, Math.round(decoded.getHeight() * scale));
+            android.graphics.Bitmap scaled =
+                    android.graphics.Bitmap.createScaledBitmap(decoded, width, height, true);
+            if (scaled != decoded) decoded.recycle();
+            decoded = scaled;
+        }
+        return new DecodedArtwork(decoded, sourceSide);
     }
 
     /**
@@ -417,10 +447,9 @@ final class ProviderRegistry implements AutoCloseable {
     private static final long SEARCH_TIMEOUT_MS = 20_000L;
 
     void search(String query, Callback<List<MediaTrack>> callback) {
-        java.util.concurrent.atomic.AtomicBoolean delivered = new java.util.concurrent.atomic.AtomicBoolean(false);
-        Callback<List<MediaTrack>> once = (value, error) -> {
-            if (delivered.compareAndSet(false, true)) deliver(callback, value, error);
-        };
+        Once<List<MediaTrack>> once = new Once<>(main, callback);
+        once.timeoutAfter(SEARCH_TIMEOUT_MS,
+                "Search timed out. Check your connection and try again.");
         searchWorker.execute(() -> {
             if (!available) { once.complete(null, "YouTube provider is not initialized"); return; }
             long start = android.os.SystemClock.elapsedRealtimeNanos();
@@ -429,9 +458,6 @@ final class ProviderRegistry implements AutoCloseable {
                     + ((android.os.SystemClock.elapsedRealtimeNanos() - start) / 1_000_000L));
             parseTracks(response, once);
         });
-        main.postDelayed(() -> once.complete(null,
-                "Search timed out. Check your connection and try again."),
-                SEARCH_TIMEOUT_MS);
     }
 
     /**
@@ -442,10 +468,8 @@ final class ProviderRegistry implements AutoCloseable {
      * {@link #albumTracks}.
      */
     void searchAlbums(String query, Callback<java.util.List<MediaTrack>> callback) {
-        java.util.concurrent.atomic.AtomicBoolean delivered = new java.util.concurrent.atomic.AtomicBoolean(false);
-        Callback<java.util.List<MediaTrack>> once = (value, error) -> {
-            if (delivered.compareAndSet(false, true)) deliver(callback, value, error);
-        };
+        Once<java.util.List<MediaTrack>> once = new Once<>(main, callback);
+        once.timeoutAfter(20_000L, "Search timed out. Check your connection and try again.");
         searchWorker.execute(() -> {
             if (!available) { once.complete(null, "YouTube provider is not initialized"); return; }
             String response = TunefoldBridge.searchAlbumsYoutube(query, 20);
@@ -474,16 +498,51 @@ final class ProviderRegistry implements AutoCloseable {
                 once.complete(result, null);
             } catch (Exception e) { once.complete(null, e.toString()); }
         });
-        main.postDelayed(() -> once.complete(null, "Search timed out. Check your connection and try again."),
-                20_000L);
+    }
+
+    /**
+     * Searches provider-hosted playlists, reported as list-shaped rows.
+     *
+     * <p>Same contract as {@link #searchAlbums}: a {@link MediaTrack} carries the
+     * cover and title for the result row, {@code providerId} is the playlist id,
+     * and tapping fetches the entries through {@link #playlist}.
+     */
+    void searchPlaylists(String query, Callback<java.util.List<MediaTrack>> callback) {
+        Once<java.util.List<MediaTrack>> once = new Once<>(main, callback);
+        once.timeoutAfter(20_000L, "Search timed out. Check your connection and try again.");
+        searchWorker.execute(() -> {
+            if (!available) { once.complete(null, "YouTube provider is not initialized"); return; }
+            String response = TunefoldBridge.searchPlaylistsYoutube(query, 20);
+            try {
+                org.json.JSONObject root = new org.json.JSONObject(response);
+                if (!root.optBoolean("ok")) {
+                    once.complete(null, root.optString("error", "Search failed"));
+                    return;
+                }
+                org.json.JSONArray playlists = root.optJSONArray("playlists");
+                java.util.List<MediaTrack> result = new java.util.ArrayList<>();
+                if (playlists != null) for (int i = 0; i < playlists.length(); i++) {
+                    org.json.JSONObject p = playlists.optJSONObject(i);
+                    if (p == null) continue;
+                    String id = p.optString("external_id", "");
+                    if (id.isEmpty() || "0".equals(id) || "null".equalsIgnoreCase(id)) continue;
+                    String thumb = "";
+                    org.json.JSONObject image = p.optJSONObject("thumbnail");
+                    if (image != null) thumb = image.optString("url", "");
+                    String owner = p.optString("owner", "");
+                    String title = p.optString("title", "Untitled");
+                    result.add(new MediaTrack("Playlist", id, title, owner, "", "", "artist",
+                            -1, thumb, "", p.toString()));
+                }
+                once.complete(result, null);
+            } catch (Exception e) { once.complete(null, e.toString()); }
+        });
     }
 
     /** Fetches an artist's profile, tracks and albums. */
     void artistContent(String artistId, Callback<org.json.JSONObject> callback) {
-        java.util.concurrent.atomic.AtomicBoolean delivered = new java.util.concurrent.atomic.AtomicBoolean(false);
-        Callback<org.json.JSONObject> once = (value, error) -> {
-            if (delivered.compareAndSet(false, true)) deliver(callback, value, error);
-        };
+        Once<org.json.JSONObject> once = new Once<>(main, callback);
+        once.timeoutAfter(20_000L, "Search timed out. Check your connection and try again.");
         searchWorker.execute(() -> {
             if (!available) { once.complete(null, "YouTube provider is not initialized"); return; }
             try {
@@ -495,8 +554,6 @@ final class ProviderRegistry implements AutoCloseable {
                 once.complete(root, null);
             } catch (Exception e) { once.complete(null, e.toString()); }
         });
-        main.postDelayed(() -> once.complete(null, "Search timed out. Check your connection and try again."),
-                20_000L);
     }
 
     /** Fetches the tracks of an album. */
@@ -509,10 +566,8 @@ final class ProviderRegistry implements AutoCloseable {
     }
 
     void searchArtists(String query, Callback<java.util.List<MediaTrack>> callback) {
-        java.util.concurrent.atomic.AtomicBoolean delivered = new java.util.concurrent.atomic.AtomicBoolean(false);
-        Callback<java.util.List<MediaTrack>> once = (value, error) -> {
-            if (delivered.compareAndSet(false, true)) deliver(callback, value, error);
-        };
+        Once<java.util.List<MediaTrack>> once = new Once<>(main, callback);
+        once.timeoutAfter(20_000L, "Search timed out. Check your connection and try again.");
         searchWorker.execute(() -> {
             if (!available) { once.complete(null, "YouTube provider is not initialized"); return; }
             String response = TunefoldBridge.searchArtistsYoutube(query, 20);
@@ -541,8 +596,6 @@ final class ProviderRegistry implements AutoCloseable {
                 once.complete(result, null);
             } catch (Exception e) { once.complete(null, e.toString()); }
         });
-        main.postDelayed(() -> once.complete(null, "Search timed out. Check your connection and try again."),
-                20_000L);
     }
 
     void resolve(String url, PlaybackTrace trace, Callback<MediaTrack> callback) {
@@ -674,8 +727,11 @@ final class ProviderRegistry implements AutoCloseable {
                         + track.provider + "/" + track.providerId + " ms="
                         + ((android.os.SystemClock.elapsedRealtimeNanos() - start) / 1_000_000L));
                 if (!root.optBoolean("ok")) {
-                    deliver(callback, null, root.optString("category", "source_resolution_failed")
-                            + ": " + root.optString("error", "Source resolution failed"));
+                    String failure = root.optString("category", "source_resolution_failed")
+                            + ": " + root.optString("error", "Source resolution failed");
+                    android.util.Log.w("Tunefold", "event=SOURCE_RESOLUTION_FAILED id="
+                            + track.provider + "/" + track.providerId + " " + failure);
+                    deliver(callback, null, failure);
                     return;
                 }
                 JSONObject source = root.getJSONObject("source");
@@ -799,6 +855,40 @@ final class ProviderRegistry implements AutoCloseable {
             }
             deliver(callback, result, null);
         } catch (Exception error) { deliver(callback, null, error.toString()); }
+    }
+
+    /**
+     * A callback that completes once and cancels its timeout when it does.
+     *
+     * <p>Search and artist requests arm a 20s backstop on the main looper. That
+     * backstop used to stay queued after a fast answer, holding the callback and
+     * its Activity until it fired; cancelling it keeps an idle app with no
+     * pending work and no stale reference.
+     */
+    private static final class Once<T> implements Callback<T> {
+        private final android.os.Handler main;
+        private final Callback<T> target;
+        private final java.util.concurrent.atomic.AtomicBoolean delivered =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        private Runnable timeout;
+
+        Once(android.os.Handler main, Callback<T> target) {
+            this.main = main;
+            this.target = target;
+        }
+
+        void timeoutAfter(long delayMs, String message) {
+            timeout = () -> complete(null, message);
+            main.postDelayed(timeout, delayMs);
+        }
+
+        @Override public void complete(T value, String error) {
+            if (!delivered.compareAndSet(false, true)) return;
+            Runnable pending = timeout;
+            if (pending != null) main.removeCallbacks(pending);
+            // Same hand-off as deliver(): provider workers never touch a view.
+            main.post(() -> target.complete(value, error));
+        }
     }
 
     private <T> void deliver(Callback<T> callback, T value, String error) {

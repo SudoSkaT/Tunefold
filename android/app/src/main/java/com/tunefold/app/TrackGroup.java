@@ -84,6 +84,9 @@ final class TrackGroup extends LinearLayout {
         header.setAction(label, target);
     }
 
+    /** Adds a control next to the heading, before its text action. */
+    void addHeaderAction(View view) { header.addActionView(view); }
+
     /** Whether this group leads anywhere; the surface decides the wording. */
     boolean hasAction() { return header.hasAction(); }
 

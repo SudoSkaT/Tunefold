@@ -36,6 +36,7 @@ final class SectionHeader extends LinearLayout {
     /** No count is shown. */
     static final int NO_COUNT = -1;
 
+    private final LinearLayout row;
     private final TextView title;
     private final TextView action;
 
@@ -71,7 +72,7 @@ final class SectionHeader extends LinearLayout {
         setOrientation(VERTICAL);
         setGravity(Gravity.CENTER_VERTICAL);
 
-        LinearLayout row = new LinearLayout(context);
+        row = new LinearLayout(context);
         row.setOrientation(HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         addView(row, new LayoutParams(LayoutParams.MATCH_PARENT,
@@ -123,6 +124,19 @@ final class SectionHeader extends LinearLayout {
             renderedTitle = composed;
             title.setText(composed);
         }
+    }
+
+    /**
+     * Adds a control to the header, before the text action.
+     *
+     * <p>Used for the two list tools on L1K3D: the heading already owns the row,
+     * and a second full-width strip for shuffle and download would separate the
+     * count from the list it counts.
+     */
+    void addActionView(View view) {
+        if (view == null) return;
+        row.addView(view, row.indexOfChild(action),
+                new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
     }
 
     /**

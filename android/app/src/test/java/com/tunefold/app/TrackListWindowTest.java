@@ -137,6 +137,22 @@ public class TrackListWindowTest {
         assertFalse(TrackList.sameTracks(new java.util.ArrayList<>(), tracks("a")));
     }
 
+    @Test public void learnedMetadataDoesNotChangeIdentityButIsVisible() {
+        MediaTrack before = TestTracks.of("yt", "a", "Old title", 1_000L);
+        MediaTrack after = TestTracks.of("yt", "a", "New title", 2_000L);
+        assertTrue(TrackList.sameTracks(java.util.Collections.singletonList(before),
+                java.util.Collections.singletonList(after)));
+        assertTrue(TrackList.metadataChanged(before, after));
+    }
+
+    @Test public void identicalMetadataIsNotAChange() {
+        MediaTrack first = TestTracks.of("yt", "a", "Same", 1_000L);
+        MediaTrack second = TestTracks.of("yt", "a", "Same", 1_000L);
+        assertFalse(TrackList.metadataChanged(first, second));
+        assertTrue(TrackList.metadataChanged(null, first));
+        assertTrue(TrackList.metadataChanged(first, null));
+    }
+
     private static java.util.List<MediaTrack> tracks(String... ids) {
         java.util.List<MediaTrack> list = new java.util.ArrayList<>();
         for (String id : ids) list.add(TestTracks.of("yt", id));

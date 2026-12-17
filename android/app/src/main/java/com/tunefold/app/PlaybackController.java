@@ -59,7 +59,7 @@ final class PlaybackController implements AudioTrackOutput.Listener {
     void play(PlayableSource source) { play(source, null); }
 
     void play(PlayableSource source, PlaybackTrace trace) {
-        startPlaybackSource(source, trace, operation.incrementAndGet(), null);
+        startPlaybackSource(source, trace, operation.incrementAndGet(), null, false);
     }
 
     /**
@@ -70,11 +70,17 @@ final class PlaybackController implements AudioTrackOutput.Listener {
      * guessing from a timer.
      */
     void play(PlayableSource source, PlaybackTrace trace, Runnable onStarted) {
-        startPlaybackSource(source, trace, operation.incrementAndGet(), onStarted);
+        play(source, trace, onStarted, false);
+    }
+
+    void play(PlayableSource source, PlaybackTrace trace, Runnable onStarted,
+              boolean preserveTail) {
+        startPlaybackSource(source, trace, operation.incrementAndGet(), onStarted,
+                preserveTail);
     }
 
     private void startPlaybackSource(PlayableSource source, PlaybackTrace trace, long requestId,
-                                     Runnable onStarted) {
+                                     Runnable onStarted, boolean preserveTail) {
         state = LOADING;
         // Delivered on the main thread. The session that owns this callback is
         // main-thread only and notifies its observers — which touch views — the moment
@@ -89,10 +95,28 @@ final class PlaybackController implements AudioTrackOutput.Listener {
             if (operation.get() != requestId) return;
             long handle = engine;
             if (released || handle == 0) { fail("Rust engine is unavailable"); return; }
+            if (preserveTail
+                    && TunefoldBridge.isDecoderFinished(handle)
+                    && TunefoldBridge.getPlaybackState(handle) == PLAYING
+                    && output.isRunning()) {
+                long deadline = System.nanoTime() + 5_000_000_000L;
+                while (operation.get() == requestId && output.isRunning()
+                        && System.nanoTime() < deadline) {
+                    try {
+                        Thread.sleep(20);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                }
+                if (operation.get() != requestId) return;
+            }
             output.requestStop();
             output.awaitStopped();
             TunefoldBridge.stopAudio(handle);
             if (operation.get() != requestId) return;
+            state = LOADING;
+            notifyChanged();
             currentSource = source;
             currentTrace = trace;
             if (trace != null) {
@@ -137,7 +161,7 @@ final class PlaybackController implements AudioTrackOutput.Listener {
                 return;
             }
             if (callback != null) callback.onTrack(track, null);
-            startPlaybackSource(source, trace, requestId, null);
+            startPlaybackSource(source, trace, requestId, null, false);
         });
     }
 
@@ -162,7 +186,7 @@ final class PlaybackController implements AudioTrackOutput.Listener {
                     fail(sourceFailure);
                     return;
                 }
-                startPlaybackSource(source, trace, requestId, null);
+                startPlaybackSource(source, trace, requestId, null, false);
             });
         });
     }
@@ -227,7 +251,7 @@ final class PlaybackController implements AudioTrackOutput.Listener {
             return;
         }
         startPlaybackSource(currentSource, currentTrace,
-                operation.incrementAndGet(), onRestarted);
+                operation.incrementAndGet(), onRestarted, false);
     }
 
     private volatile PlayableSource currentSource;
@@ -277,7 +301,7 @@ final class PlaybackController implements AudioTrackOutput.Listener {
         if (!canSeek(positionMs)) return false;
         long attempt = operation.incrementAndGet();
         startedCallback = null;
-        startPlaybackSource(currentSource, currentTrace, attempt, null);
+        startPlaybackSource(currentSource, currentTrace, attempt, null, false);
         return true;
     }
 

@@ -184,6 +184,20 @@ public class LibraryTest {
         assertTrue("membership is intact", reader.isLiked(TestTracks.of("YouTube", "a")));
     }
 
+    @Test public void learnedMetadataBumpsTheRevisionOnlyWhenItChanges() {
+        Library library = new Library(directory);
+        TrackKey key = TrackKey.of("YouTube", "a");
+        library.setLiked(TestTracks.of("YouTube", "a", "Old", 1L), true);
+        int before = library.revision();
+        assertTrue(library.learnMetadata(key,
+                TestTracks.of("YouTube", "a", "New", 2_000L)));
+        assertTrue("learned metadata is an observable change", library.revision() > before);
+        assertEquals("New", library.labelFor(key));
+        int settled = library.revision();
+        library.learnMetadata(key, TestTracks.of("YouTube", "a", "New", 2_000L));
+        assertEquals("the same answer is not a new revision", settled, library.revision());
+    }
+
     @Test public void unlikingForgetsTheLabel() {
         Library writer = new Library(directory);
         writer.toggleLiked(TestTracks.of("YouTube", "a"));
@@ -447,6 +461,89 @@ public class LibraryTest {
         assertEquals("https://img.example/a.jpg",
                 reader.thumbnailFor(TrackKey.of("YouTube", "a")));
         assertTrue("membership survived too", reader.isLiked(TestTracks.of("YouTube", "a")));
+    }
+
+    /** A whole list survives a restart with its own metadata, and only its own. */
+    @Test public void savedCollectionSurvivesRestartAndKeepsOrder() throws Exception {
+        Library first = new Library(directory);
+        SavedCollection playlist = new SavedCollection(SavedCollection.Kind.PLAYLIST,
+                "PL1", "Mezcla | nocturna", "Curador", "https://img.example/pl1.jpg", 12);
+        SavedCollection album = new SavedCollection(SavedCollection.Kind.ALBUM,
+                "AL1", "Disco", "Banda", "https://img.example/al1.jpg", 9);
+        assertTrue(first.setCollectionSaved(album, true));
+        assertTrue(first.setCollectionSaved(playlist, true));
+        first.awaitWritesForTest();
+
+        Library restarted = new Library(directory);
+        restarted.load();
+        List<SavedCollection> saved = restarted.savedCollections();
+        assertEquals(2, saved.size());
+        assertEquals("saved order is library order", album, saved.get(0));
+        assertEquals("a separator in a title does not split the record",
+                "Mezcla | nocturna", saved.get(1).title);
+        assertTrue(restarted.isCollectionSaved(playlist));
+        assertTrue(restarted.isCollectionSaved(album));
+    }
+
+    /** Saving the same list again with better metadata updates rather than duplicates. */
+    @Test public void resavingACollectionUpdatesItsMetadata() {
+        Library library = new Library(directory);
+        SavedCollection provisional = new SavedCollection(SavedCollection.Kind.PLAYLIST,
+                "PL1", "Cargando lista…", "", "", -1);
+        SavedCollection full = new SavedCollection(SavedCollection.Kind.PLAYLIST,
+                "PL1", "Lista real", "Curador", "https://img.example/pl1.jpg", 30);
+        assertTrue(library.setCollectionSaved(provisional, true));
+        assertTrue(library.setCollectionSaved(full, true));
+        assertEquals(1, library.savedCollections().size());
+        assertEquals(full, library.savedCollections().get(0));
+    }
+
+    /** Removing a list is a real change; removing it twice is not. */
+    @Test public void removingACollectionIsIdempotent() {
+        Library library = new Library(directory);
+        SavedCollection playlist = new SavedCollection(SavedCollection.Kind.PLAYLIST,
+                "PL1", "Lista", "Curador", "", 3);
+        assertTrue(library.setCollectionSaved(playlist, true));
+        assertTrue(library.setCollectionSaved(playlist, false));
+        assertFalse(library.setCollectionSaved(playlist, false));
+        assertFalse(library.isCollectionSaved(playlist));
+        assertTrue(library.savedCollections().isEmpty());
+    }
+
+    /** Field records are allowed before the membership that makes them meaningful. */
+    @Test public void collectionFieldsAreOrderIndependentAndOrphansAreDropped() {
+        Library reader = new Library(directory);
+        reader.loadFromForTest("n|Playlist|PL1|Nombre real\n"
+                + "o|Playlist|PL1|Curador\n"
+                + "s|Playlist|PL1\n"
+                + "n|Playlist|ghost|Nunca guardada\n"
+                + "s|Album|AL1\n");
+        List<SavedCollection> saved = reader.savedCollections();
+        assertEquals(2, saved.size());
+        assertEquals("Playlist|PL1", saved.get(0).key());
+        assertEquals("Nombre real", saved.get(0).title);
+        assertEquals("Curador", saved.get(0).owner);
+        assertEquals("Album|AL1", saved.get(1).key());
+        assertTrue(reader.savedCollections().stream()
+                .noneMatch(c -> c.id.equals("ghost")));
+    }
+
+    /** The bridge stringifies a missing value as "null"; that is not metadata. */
+    @Test public void missingBridgeMetadataDoesNotBecomeVisibleText() {
+        SavedCollection playlist = new SavedCollection(SavedCollection.Kind.PLAYLIST,
+                "PL1", "null", "null", "null", 0);
+        assertEquals("Sin título", playlist.title);
+        assertEquals("", playlist.owner);
+        assertEquals("", playlist.thumbnail);
+        assertEquals(-1, playlist.trackCount);
+
+        SavedCollection updated = new SavedCollection(SavedCollection.Kind.PLAYLIST,
+                "PL1", "Lista", "Curador", "https://img.example/pl1.jpg", 8)
+                .withMetadata("null", "null", "null", 0);
+        assertEquals("Lista", updated.title);
+        assertEquals("Curador", updated.owner);
+        assertEquals("https://img.example/pl1.jpg", updated.thumbnail);
+        assertEquals(8, updated.trackCount);
     }
 
     private String readLibraryFile() {

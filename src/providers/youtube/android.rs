@@ -4,12 +4,14 @@
 //! provider-neutral catalog/stream registries used by desktop; Android UI and
 //! the audio engine only exchange serialized domain tracks and remote sources.
 
+use std::future::Future;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
 
-use jni::objects::{JClass, JString};
+use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jstring, JNI_FALSE, JNI_TRUE};
-use jni::JNIEnv;
+use jni::{JNIEnv, JavaVM};
 use serde_json::{json, Value};
 use tokio::runtime::Runtime;
 
@@ -17,6 +19,7 @@ use crate::api::ComposedMedia;
 use crate::catalog::CatalogError;
 use crate::domain::album::Album;
 use crate::domain::artist::Artist;
+use crate::domain::external_playlist::ExternalPlaylist;
 use crate::domain::lyrics::SyncLyrics;
 use crate::domain::source::Source;
 use crate::domain::track::Track;
@@ -24,6 +27,87 @@ use crate::infrastructure::config::FeatureFlags;
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static MEDIA: OnceLock<ComposedMedia> = OnceLock::new();
+static JAVA_VM: OnceLock<JavaVM> = OnceLock::new();
+static PO_TOKEN_BRIDGE: OnceLock<GlobalRef> = OnceLock::new();
+
+struct AndroidPoTokenProvider;
+
+impl rustypipe::client::PoTokenProvider for AndroidPoTokenProvider {
+    fn mint_tokens<'a>(
+        &'a self,
+        idents: &'a [&'a str],
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>> {
+        let idents: Vec<String> = idents.iter().map(|ident| (*ident).to_owned()).collect();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let refs: Vec<&str> = idents.iter().map(String::as_str).collect();
+                mint_po_tokens(&refs)
+            })
+            .await
+            .map_err(|error| format!("PO token bridge task failed: {error}"))?
+        })
+    }
+}
+
+pub(super) fn po_token_provider() -> Arc<dyn rustypipe::client::PoTokenProvider> {
+    Arc::new(AndroidPoTokenProvider)
+}
+
+fn clear_pending_exception(env: &mut JNIEnv<'_>) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
+fn mint_po_tokens(idents: &[&str]) -> Result<Vec<String>, String> {
+    let vm = JAVA_VM
+        .get()
+        .ok_or_else(|| "JavaVM is not initialized".to_string())?;
+    let bridge = PO_TOKEN_BRIDGE
+        .get()
+        .ok_or_else(|| "PO token bridge is not initialized".to_string())?;
+    let mut env = vm
+        .attach_current_thread()
+        .map_err(|error| error.to_string())?;
+    let array = env
+        .new_object_array(idents.len() as i32, "java/lang/String", JObject::null())
+        .map_err(|error| error.to_string())?;
+    for (index, ident) in idents.iter().enumerate() {
+        let value = env.new_string(ident).map_err(|error| error.to_string())?;
+        env.set_object_array_element(&array, index as i32, value)
+            .map_err(|error| error.to_string())?;
+    }
+    let result = match env.call_static_method(
+        bridge,
+        "mintTokens",
+        "([Ljava/lang/String;)Ljava/lang/String;",
+        &[JValue::Object(&array)],
+    ) {
+        Ok(result) => result,
+        Err(error) => {
+            clear_pending_exception(&mut env);
+            return Err(error.to_string());
+        }
+    };
+    let object = result.l().map_err(|error| error.to_string())?;
+    if object.is_null() {
+        return Err("Android PO token provider failed".to_string());
+    }
+    let java_string = JString::from(object);
+    let string = env
+        .get_string(&java_string)
+        .map_err(|error| error.to_string())?;
+    let output: String = string.into();
+    let tokens: Vec<String> = output.split_whitespace().map(str::to_owned).collect();
+    if tokens.len() != idents.len() {
+        return Err(format!(
+            "Android PO token provider returned {} tokens for {} identifiers",
+            tokens.len(),
+            idents.len()
+        ));
+    }
+    Ok(tokens)
+}
 
 fn runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| {
@@ -65,6 +149,10 @@ fn encode_artists(artists: Vec<Artist>) -> Value {
     json!({"ok": true, "artists": artists})
 }
 
+fn encode_playlists(playlists: Vec<ExternalPlaylist>) -> Value {
+    json!({"ok": true, "playlists": playlists})
+}
+
 fn catalog_error_category(error: &CatalogError) -> &'static str {
     match error {
         CatalogError::Http(_) => "network_error",
@@ -87,6 +175,26 @@ pub extern "system" fn Java_com_tunefold_app_TunefoldBridge_initializeYoutube(
         Ok(path) if !path.trim().is_empty() => PathBuf::from(path),
         _ => return JNI_FALSE,
     };
+    if let Ok(vm) = env.get_java_vm() {
+        let _ = JAVA_VM.set(vm);
+    }
+    if PO_TOKEN_BRIDGE.get().is_none() {
+        match env.find_class("com/tunefold/app/PoTokenBridge") {
+            Ok(class) => match env.new_global_ref(&class) {
+                Ok(class) => {
+                    let _ = PO_TOKEN_BRIDGE.set(class);
+                }
+                Err(_) => {
+                    clear_pending_exception(&mut env);
+                    return JNI_FALSE;
+                }
+            },
+            Err(_) => {
+                clear_pending_exception(&mut env);
+                return JNI_FALSE;
+            }
+        }
+    }
     let _ = runtime();
     if MEDIA.get().is_none() {
         let flags = FeatureFlags {
@@ -207,6 +315,43 @@ pub extern "system" fn Java_com_tunefold_app_TunefoldBridge_searchArtistsYoutube
     })();
     match result {
         Ok(artists) => return_json(&mut env, encode_artists(artists)),
+        Err((category, message)) => return_json(&mut env, failure(category, message)),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_tunefold_app_TunefoldBridge_searchPlaylistsYoutube(
+    mut env: JNIEnv,
+    _class: JClass,
+    query: JString,
+    limit: jint,
+) -> jstring {
+    let query = match read_string(&mut env, &query) {
+        Ok(query) if !query.trim().is_empty() => query,
+        _ => return return_json(&mut env, failure("search_failed", "Search query is empty")),
+    };
+    let result = (|| {
+        let media = MEDIA.get().ok_or_else(|| {
+            (
+                "provider_unavailable",
+                "provider is not initialized".to_string(),
+            )
+        })?;
+        let provider = media.catalog.get(Source::YouTube).ok_or_else(|| {
+            (
+                "provider_unavailable",
+                "YouTube catalog is disabled".to_string(),
+            )
+        })?;
+        runtime().block_on(async {
+            provider
+                .search_playlists(&query, limit.clamp(1, 25) as u32)
+                .await
+                .map_err(|error| (catalog_error_category(&error), error.to_string()))
+        })
+    })();
+    match result {
+        Ok(playlists) => return_json(&mut env, encode_playlists(playlists)),
         Err((category, message)) => return_json(&mut env, failure(category, message)),
     }
 }

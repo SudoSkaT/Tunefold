@@ -179,6 +179,15 @@ impl CatalogProvider for YouTubeAdapter {
         self.inner.search_albums(query, limit).await
     }
 
+    async fn search_playlists(
+        &self,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<crate::domain::external_playlist::ExternalPlaylist>, crate::catalog::CatalogError>
+    {
+        self.inner.search_playlists(query, limit).await
+    }
+
     async fn get_track(&self, external_id: &str) -> Result<Track, crate::catalog::CatalogError> {
         self.inner.get_track(external_id).await
     }
@@ -271,6 +280,28 @@ mod tests {
             msg: "sign in to confirm".into(),
         };
         assert_eq!(classify_rp_error(&Rp::Extraction(unavail)), C::Unsupported);
+        // An IP/VPN ban or captcha is anti-bot, not "this track has no audio".
+        // Misclassifying it as Unsupported hid the real cause and let the next
+        // track hammer the same blocked IP.
+        for reason in [Reason::IpBan, Reason::VpnBan, Reason::Captcha] {
+            let blocked = Ex::Unavailable {
+                reason,
+                msg: "sign in to confirm you are not a bot".into(),
+            };
+            assert_eq!(
+                classify_rp_error(&Rp::Extraction(blocked)),
+                C::AuthenticationRequired,
+                "{reason:?}"
+            );
+        }
+        let try_again = Ex::Unavailable {
+            reason: Reason::TryAgain,
+            msg: "try again later".into(),
+        };
+        assert_eq!(
+            classify_rp_error(&Rp::Extraction(try_again)),
+            C::RateLimited
+        );
         let not_found = Ex::NotFound {
             id: "abc".into(),
             msg: "no existe".into(),

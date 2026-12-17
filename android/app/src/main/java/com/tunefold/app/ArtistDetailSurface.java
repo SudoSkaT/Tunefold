@@ -154,6 +154,12 @@ final class ArtistDetailSurface extends SectionSurface {
 
     @Override void onShow() { }
 
+    /** Download notifications arrive through the session; keep rows current. */
+    @Override void refresh() {
+        tracks.refresh();
+        albums.refresh();
+    }
+
     @Override void setActiveKey(TrackKey key) {
         tracks.setActiveTrack(key);
         albums.setActiveTrack(key);

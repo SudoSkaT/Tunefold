@@ -31,7 +31,9 @@ mod channel_rss;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::{borrow::Cow, fmt::Debug, time::Duration};
 
@@ -448,12 +450,33 @@ pub struct RustyPipeBuilder {
     botguard_bin: DefaultOpt<OsString>,
     snapshot_file: Option<PathBuf>,
     po_token_cache: bool,
+    po_token_provider: Option<Arc<dyn PoTokenProvider>>,
+}
+
+/// In-process PO token provider.
+///
+/// Implementations generate one token per identifier in the same order as the
+/// input slice. This allows platforms without an external `rustypipe-botguard`
+/// binary (such as Android WebView) to supply BotGuard tokens.
+pub trait PoTokenProvider: Send + Sync {
+    /// Generate PO tokens for the supplied identifiers.
+    fn mint_tokens<'a>(
+        &'a self,
+        idents: &'a [&'a str],
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>>;
+}
+
+enum BotguardSource {
+    Process {
+        program: OsString,
+        snapshot_file: PathBuf,
+    },
+    Provider(Arc<dyn PoTokenProvider>),
 }
 
 struct BotguardCfg {
-    program: OsString,
+    source: BotguardSource,
     version: String,
-    snapshot_file: PathBuf,
     po_token_cache: bool,
 }
 
@@ -718,6 +741,7 @@ impl RustyPipeBuilder {
             botguard_bin: DefaultOpt::Default,
             snapshot_file: None,
             po_token_cache: false,
+            po_token_provider: None,
         }
     }
 
@@ -782,32 +806,43 @@ impl RustyPipeBuilder {
 
         let visitor_data_cache = VisitorDataCache::new(http.clone(), 50, 20);
 
-        let botguard = match self.botguard_bin {
-            DefaultOpt::Some(botguard_bin) => Some(detect_botguard_bin(botguard_bin)?),
-            DefaultOpt::None => None,
-            DefaultOpt::Default => detect_botguard_bin("./rustypipe-botguard".into())
-                .or_else(|_| detect_botguard_bin("rustypipe-botguard".into()))
-                .map_err(|e| tracing::debug!("could not detect rustypipe-botguard: {e}"))
-                .ok(),
-        }
-        .map(|(program, version)| {
-            tracing::debug!(
-                "rustypipe-botguard: using {} at {}",
-                version,
-                program.to_string_lossy()
-            );
-
-            BotguardCfg {
-                program: program.to_owned(),
-                version,
-                snapshot_file: self.snapshot_file.unwrap_or_else(|| {
-                    let mut snapshot_file = storage_dir.clone();
-                    snapshot_file.push("bg_snapshot.bin");
-                    snapshot_file
-                }),
+        let botguard = if let Some(provider) = self.po_token_provider {
+            tracing::debug!("rustypipe-botguard: using in-process PO token provider");
+            Some(BotguardCfg {
+                source: BotguardSource::Provider(provider),
+                version: "in-process provider".to_owned(),
                 po_token_cache: self.po_token_cache,
+            })
+        } else {
+            match self.botguard_bin {
+                DefaultOpt::Some(botguard_bin) => Some(detect_botguard_bin(botguard_bin)?),
+                DefaultOpt::None => None,
+                DefaultOpt::Default => detect_botguard_bin("./rustypipe-botguard".into())
+                    .or_else(|_| detect_botguard_bin("rustypipe-botguard".into()))
+                    .map_err(|e| tracing::debug!("could not detect rustypipe-botguard: {e}"))
+                    .ok(),
             }
-        });
+            .map(|(program, version)| {
+                tracing::debug!(
+                    "rustypipe-botguard: using {} at {}",
+                    version,
+                    program.to_string_lossy()
+                );
+
+                BotguardCfg {
+                    source: BotguardSource::Process {
+                        program: program.to_owned(),
+                        snapshot_file: self.snapshot_file.unwrap_or_else(|| {
+                            let mut snapshot_file = storage_dir.clone();
+                            snapshot_file.push("bg_snapshot.bin");
+                            snapshot_file
+                        }),
+                    },
+                    version,
+                    po_token_cache: self.po_token_cache,
+                }
+            })
+        };
 
         Ok(RustyPipe {
             inner: Arc::new(RustyPipeRef {
@@ -1086,6 +1121,13 @@ impl RustyPipeBuilder {
     #[must_use]
     pub fn po_token_cache(mut self) -> Self {
         self.po_token_cache = true;
+        self
+    }
+
+    /// Use an in-process PO token provider instead of the `rustypipe-botguard` binary
+    #[must_use]
+    pub fn po_token_provider(mut self, provider: Arc<dyn PoTokenProvider>) -> Self {
+        self.po_token_provider = Some(provider);
         self
     }
 }
@@ -2282,59 +2324,87 @@ impl RustyPipeQuery {
             .ok_or(ExtractionError::Botguard("not enabled".into()))?;
 
         let start = std::time::Instant::now();
-        let cmd = tokio::process::Command::new(&bg.program)
-            .arg("--snapshot-file")
-            .arg(&bg.snapshot_file)
-            .arg("--")
-            .args(idents)
-            .output()
-            .await
-            .map_err(|e| Error::Extraction(ExtractionError::Botguard(e.to_string().into())))?;
-        if !cmd.status.success() {
-            return Err(Error::Extraction(ExtractionError::Botguard(
-                String::from_utf8_lossy(&cmd.stderr).into_owned().into(),
-            )));
-        }
-
-        let output = String::from_utf8(cmd.stdout)
-            .map_err(|e| Error::Extraction(ExtractionError::Botguard(e.to_string().into())))?;
-
-        let mut words = output.split_whitespace();
-        let mut tokens = Vec::with_capacity(idents.len());
-        for _ in 0..idents.len() {
-            tokens.push(
-                words
-                    .next()
-                    .ok_or(ExtractionError::Botguard("too few tokens returned".into()))?
-                    .to_owned(),
-            );
-        }
-
-        let mut valid_until = None;
-        let mut from_snapshot = false;
-        for word in words {
-            if let Some((k, v)) = word.split_once('=') {
-                match k {
-                    "valid_until" => {
-                        valid_until = Some(
-                            v.parse::<i64>()
-                                .ok()
-                                .and_then(|x| OffsetDateTime::from_unix_timestamp(x).ok())
-                                .ok_or(ExtractionError::Botguard(
-                                    format!("invalid validity date: {v}").into(),
-                                ))?,
-                        );
-                    }
-                    "from_snapshot" => {
-                        from_snapshot = v.eq_ignore_ascii_case("true") || v == "1";
-                    }
-                    _ => {}
+        let (tokens, valid_until, from_snapshot) = match &bg.source {
+            BotguardSource::Process {
+                program,
+                snapshot_file,
+            } => {
+                let cmd = tokio::process::Command::new(program)
+                    .arg("--snapshot-file")
+                    .arg(snapshot_file)
+                    .arg("--")
+                    .args(idents)
+                    .output()
+                    .await
+                    .map_err(|e| {
+                        Error::Extraction(ExtractionError::Botguard(e.to_string().into()))
+                    })?;
+                if !cmd.status.success() {
+                    return Err(Error::Extraction(ExtractionError::Botguard(
+                        String::from_utf8_lossy(&cmd.stderr).into_owned().into(),
+                    )));
                 }
-            }
-        }
 
-        let valid_until =
-            valid_until.unwrap_or_else(|| OffsetDateTime::now_utc() + time::Duration::hours(12));
+                let output = String::from_utf8(cmd.stdout).map_err(|e| {
+                    Error::Extraction(ExtractionError::Botguard(e.to_string().into()))
+                })?;
+
+                let mut words = output.split_whitespace();
+                let mut tokens = Vec::with_capacity(idents.len());
+                for _ in 0..idents.len() {
+                    tokens.push(
+                        words
+                            .next()
+                            .ok_or(ExtractionError::Botguard("too few tokens returned".into()))?
+                            .to_owned(),
+                    );
+                }
+
+                let mut valid_until = None;
+                let mut from_snapshot = false;
+                for word in words {
+                    if let Some((k, v)) = word.split_once('=') {
+                        match k {
+                            "valid_until" => {
+                                valid_until = Some(
+                                    v.parse::<i64>()
+                                        .ok()
+                                        .and_then(|x| OffsetDateTime::from_unix_timestamp(x).ok())
+                                        .ok_or(ExtractionError::Botguard(
+                                            format!("invalid validity date: {v}").into(),
+                                        ))?,
+                                );
+                            }
+                            "from_snapshot" => {
+                                from_snapshot = v.eq_ignore_ascii_case("true") || v == "1";
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                let valid_until = valid_until.unwrap_or_else(|| {
+                    OffsetDateTime::now_utc() + time::Duration::hours(12)
+                });
+                (tokens, valid_until, from_snapshot)
+            }
+            BotguardSource::Provider(provider) => {
+                let tokens = provider
+                    .mint_tokens(idents)
+                    .await
+                    .map_err(|e| Error::Extraction(ExtractionError::Botguard(e.into())))?;
+                if tokens.len() != idents.len() {
+                    return Err(Error::Extraction(ExtractionError::Botguard(
+                        "wrong number of tokens returned".into(),
+                    )));
+                }
+                (
+                    tokens,
+                    OffsetDateTime::now_utc() + time::Duration::hours(12),
+                    false,
+                )
+            }
+        };
 
         tracing::debug!(
             "generated PO token (valid_until {}, from_snapshot={}, took {}ms)",

@@ -51,6 +51,42 @@ final class TrackDownloader implements AutoCloseable {
 
     interface Observer { void onDownloadChanged(TrackKey key, DownloadState state); }
 
+    /** A snapshot of the current batch, for headers and diagnostics. */
+    static final class BatchProgress {
+        final int total;
+        final int settled;
+        final int failed;
+        final int queued;
+        final int running;
+
+        BatchProgress(int total, int settled, int failed, int queued, int running) {
+            this.total = Math.max(0, total);
+            this.settled = Math.max(0, settled);
+            this.failed = Math.max(0, failed);
+            this.queued = Math.max(0, queued);
+            this.running = Math.max(0, running);
+        }
+
+        /** True while at least one accepted track is still waiting or transferring. */
+        boolean isActive() { return queued + running > 0; }
+
+        /** True once every accepted track reached a terminal state. */
+        boolean isComplete() { return total > 0 && settled >= total; }
+
+        /** Short, honest summary for a header action. */
+        String summary() {
+            if (total == 0) return "";
+            if (isActive()) {
+                return "Descargando " + settled + " de " + total;
+            }
+            if (failed > 0) {
+                return "Descargas: " + (total - failed) + " de " + total
+                        + ", " + failed + " con error";
+            }
+            return "Descargas completadas: " + total;
+        }
+    }
+
     /**
      * Supplies the native engine handle at the moment it is needed.
      *
@@ -71,13 +107,19 @@ final class TrackDownloader implements AutoCloseable {
         final TrackKey key;
         final MediaTrack track;
         final long id;
+        final long resolveAttempt;
         volatile long lastReported;
         final long startedAtMs = android.os.SystemClock.elapsedRealtime();
 
         Job(TrackKey key, MediaTrack track, long id) {
+            this(key, track, id, 0L);
+        }
+
+        Job(TrackKey key, MediaTrack track, long id, long resolveAttempt) {
             this.key = key;
             this.track = track;
             this.id = id;
+            this.resolveAttempt = resolveAttempt;
         }
 
         long speed(long received) {
@@ -94,6 +136,20 @@ final class TrackDownloader implements AutoCloseable {
     private final RecoveryPolicy recovery = new RecoveryPolicy();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Map<TrackKey, Job> jobs = new HashMap<>();
+    /** Batches run two at a time: one list should not saturate the connection. */
+    private static final int MAX_CONCURRENT_BATCH = 2;
+    private final java.util.ArrayDeque<MediaTrack> batchQueue = new java.util.ArrayDeque<>();
+    private final java.util.HashSet<TrackKey> batchQueued = new java.util.HashSet<>();
+    private final java.util.HashSet<TrackKey> batchRunning = new java.util.HashSet<>();
+    /** Every identity accepted into the current batch, even after it settles. */
+    private final java.util.HashSet<TrackKey> batchTracked = new java.util.HashSet<>();
+    /** Batch identities that reached any terminal state. */
+    private final java.util.HashSet<TrackKey> batchSettled = new java.util.HashSet<>();
+    /** Batch identities that ended in FAILED or CANCELLED. */
+    private final java.util.HashSet<TrackKey> batchFailed = new java.util.HashSet<>();
+    /** Token of the live source-resolution request per identity. */
+    private final Map<TrackKey, Long> resolveAttempts = new HashMap<>();
+    private long nextResolveAttempt = 1L;
     private final DownloadRegistry registry;
     private volatile Observer observer;
     private volatile boolean closed;
@@ -175,6 +231,87 @@ final class TrackDownloader implements AutoCloseable {
     }
 
     /**
+     * Downloads a whole album or playlist.
+     *
+     * <p>Not a second download path: every entry goes through {@link #start}, so the
+     * dedup rules and the native transfer are exactly the same as a single track.
+     * Entries that are already downloaded or already running are skipped, and a
+     * small window keeps a long list from opening one connection per song.
+     */
+    void startAll(java.util.List<MediaTrack> tracks) {
+        if (closed || tracks == null || tracks.isEmpty()) return;
+        java.util.List<TrackKey> accepted = new java.util.ArrayList<>();
+        synchronized (this) {
+            // A new batch starts only when the previous one has no work left. This
+            // keeps the totals honest without a second, UI-owned counter.
+            if (batchQueued.isEmpty() && batchRunning.isEmpty()) {
+                batchTracked.clear();
+                batchSettled.clear();
+                batchFailed.clear();
+            }
+            for (MediaTrack track : tracks) {
+                TrackKey key = TrackKey.of(track);
+                if (key == null || batchQueued.contains(key) || batchRunning.contains(key)) continue;
+                if (batchTracked.contains(key)) continue;
+                if (registry.isDownloaded(key) || registry.isActive(key)) continue;
+                batchQueued.add(key);
+                batchQueue.add(track);
+                batchTracked.add(key);
+                accepted.add(key);
+            }
+        }
+        // Mark every accepted identity before the window opens: the user asked for
+        // the whole list, so even the ones waiting for a slot must say so.
+        for (TrackKey key : accepted) registry.enqueue(key);
+        drainBatch();
+    }
+
+    /** Starts queued batch entries until the window is full or the queue is empty. */
+    private void drainBatch() {
+        while (true) {
+            MediaTrack next;
+            TrackKey key;
+            synchronized (this) {
+                if (batchRunning.size() >= MAX_CONCURRENT_BATCH) return;
+                next = batchQueue.poll();
+                if (next == null) return;
+                key = TrackKey.of(next);
+                if (key == null) continue;
+                batchQueued.remove(key);
+            }
+            if (!start(next)) settleBatch(key);
+        }
+    }
+
+    /** Frees a batch slot and starts the next entry, if any. */
+    private void releaseBatch(TrackKey key) {
+        if (key == null) return;
+        boolean released;
+        synchronized (this) { released = batchRunning.remove(key); }
+        settleBatch(key);
+        if (released) drainBatch();
+    }
+
+    /**
+     * Records that one batch identity reached a terminal state.
+     *
+     * <p>Idempotent: failure and cancellation paths both call it, and a retry of
+     * the same identity clears the settled flags again when it starts.
+     */
+    private void settleBatch(TrackKey key) {
+        if (key == null) return;
+        synchronized (this) {
+            if (!batchTracked.contains(key) || !batchSettled.add(key)) return;
+            batchQueued.remove(key);
+            DownloadState state = registry.stateOfCached(key);
+            if (state.phase == DownloadState.Phase.FAILED
+                    || state.phase == DownloadState.Phase.CANCELLED) {
+                batchFailed.add(key);
+            }
+        }
+    }
+
+    /**
      * Starts the download of {@code track}, unless that would duplicate work.
      *
      * <p>Refusals are reported through the observer rather than silently ignored
@@ -206,11 +343,27 @@ final class TrackDownloader implements AutoCloseable {
         synchronized (jobs) {
             if (jobs.containsKey(key)) return false;
         }
+        // A tap on a row that is waiting for a batch slot starts it now instead
+        // of leaving the same entry to be picked up twice.
+        long attempt;
+        boolean inBatch;
+        synchronized (this) {
+            boolean wasQueued = batchQueued.remove(key);
+            if (wasQueued) batchQueue.removeIf(next -> key.equals(TrackKey.of(next)));
+            inBatch = batchTracked.contains(key);
+            if (inBatch) {
+                batchSettled.remove(key);
+                batchFailed.remove(key);
+                batchRunning.add(key);
+            }
+            attempt = nextResolveAttempt++;
+            resolveAttempts.put(key, attempt);
+        }
         registry.beginResolving(key);
         PlaybackTrace.markCurrent(PlaybackTrace.DOWNLOAD_START, "id=" + key);
         // Deadline for this attempt. Guards the case where the resolver never
         // calls back at all, which would otherwise strand the state machine.
-        Job pending = new Job(key, track, 0);
+        Job pending = new Job(key, track, 0, attempt);
         scheduleResolveTimeout(pending);
         providers.playableSource(track, null, (source, failure) ->
                 main.post(() -> onSourceResolved(pending, source, failure)));
@@ -222,9 +375,15 @@ final class TrackDownloader implements AutoCloseable {
         main.postDelayed(() -> {
             if (closed) return;
             TrackKey key = pending.key;
+            synchronized (TrackDownloader.this) {
+                Long current = resolveAttempts.get(key);
+                if (current == null || current != pending.resolveAttempt) return;
+                resolveAttempts.remove(key);
+            }
             if (registry.stateOf(key).phase != DownloadState.Phase.RESOLVING_SOURCE) return;
             Log.i(TAG, "event=DOWNLOAD_RESOLVE_TIMEOUT id=" + key);
             registry.fail(key, "Source resolution timed out");
+            releaseBatch(key);
         }, RESOLVE_TIMEOUT_MS);
     }
 
@@ -237,8 +396,17 @@ final class TrackDownloader implements AutoCloseable {
     private void onSourceResolved(Job pending, PlayableSource source, String failure) {
         if (closed) return;
         TrackKey key = pending.key;
+        synchronized (this) {
+            Long current = resolveAttempts.get(key);
+            if (current == null || current != pending.resolveAttempt) {
+                Log.i(TAG, "event=DOWNLOAD_SUPERSEDED id=" + key);
+                return;
+            }
+            resolveAttempts.remove(key);
+        }
         if (failure != null || source == null) {
             registry.fail(key, failure == null ? "Source resolution failed" : failure);
+            releaseBatch(key);
             return;
         }
         // Deliberately NOT registry.canStart(): that answers "may the user start
@@ -247,11 +415,13 @@ final class TrackDownloader implements AutoCloseable {
         // attempt is still the live one.
         if (registry.stateOf(key).phase != DownloadState.Phase.RESOLVING_SOURCE) {
             Log.i(TAG, "event=DOWNLOAD_SUPERSEDED id=" + key);
+            releaseBatch(key);
             return;
         }
         if (registry.isDownloaded(key)) {
             registry.alreadyDownloaded(key, registry.storedSize(key));
             Log.i(TAG, "event=DOWNLOAD_ALREADY_EXISTS id=" + key);
+            releaseBatch(key);
             return;
         }
         long id;
@@ -260,10 +430,12 @@ final class TrackDownloader implements AutoCloseable {
                     key.provider(), key.providerTrackId(), source.url, source.headersJson);
         } catch (Throwable failureStarting) {
             registry.fail(key, "Download could not start: " + failureStarting);
+            releaseBatch(key);
             return;
         }
         if (id <= 0) {
             registry.fail(key, "Download could not start");
+            releaseBatch(key);
             return;
         }
         Job job = new Job(key, pending.track, id);
@@ -276,11 +448,19 @@ final class TrackDownloader implements AutoCloseable {
 
     boolean cancel(TrackKey key) {
         if (key == null) return false;
+        boolean wasQueued;
+        synchronized (this) {
+            wasQueued = batchQueued.remove(key);
+            if (wasQueued) batchQueue.removeIf(next -> key.equals(TrackKey.of(next)));
+            resolveAttempts.remove(key);
+        }
         Job job;
         synchronized (jobs) { job = jobs.remove(key); }
         if (job != null) TunefoldBridge.cancelDownload(engines.handle(), job.id);
         DownloadState state = registry.cancel(key);
         PlaybackTrace.markCurrent(PlaybackTrace.DOWNLOAD_CANCELLED, "id=" + key);
+        if (wasQueued) settleBatch(key);
+        releaseBatch(key);
         return state.phase == DownloadState.Phase.CANCELLED;
     }
 
@@ -365,12 +545,17 @@ final class TrackDownloader implements AutoCloseable {
         // The title is registered with the file rather than kept in the session: the
         // file is what survives, and a download row that lost its name on every restart
         // read as a bare provider id.
-        String title = job.track == null ? null : job.track.title;
-        String thumbnail = job.track == null ? null : job.track.thumbnail;
-        String artist = job.track == null ? null : (job.track.artist == null || job.track.artist.trim().isEmpty()
-                ? job.track.channel : job.track.artist);
-        String album = job.track == null ? null : job.track.album;
+        String title = job.track == null ? null
+                : firstNonBlank(job.track.title, registry.titleOf(key));
+        String thumbnail = job.track == null ? null
+                : firstNonBlank(job.track.thumbnail, registry.thumbnailOf(key));
+        String artist = job.track == null ? null
+                : firstNonBlank(firstNonBlank(job.track.artist, job.track.channel),
+                        registry.artistOf(key));
+        String album = job.track == null ? null
+                : firstNonBlank(job.track.album, registry.albumOf(key));
         long durationMs = job.track == null ? -1L : job.track.durationMs;
+        if (durationMs <= 0L) durationMs = registry.durationOf(key);
         boolean registered = committed != null
                 && store.register(key.provider(), key.providerTrackId(), new File(committed), title, thumbnail,
                         artist, album, durationMs);
@@ -391,6 +576,7 @@ final class TrackDownloader implements AutoCloseable {
                 PlaybackTrace.markCurrent(PlaybackTrace.DOWNLOAD_FAILED,
                         "id=" + key + " error=" + message);
             }
+            releaseBatch(key);
             return;
         }
         File audio = store.get(key.provider(), key.providerTrackId());
@@ -398,6 +584,7 @@ final class TrackDownloader implements AutoCloseable {
         registry.complete(key, size, title);
         PlaybackTrace.markCurrent(PlaybackTrace.DOWNLOAD_COMPLETE, "id=" + key + " bytes=" + size);
         Log.i(TAG, "event=DOWNLOAD_COMPLETE id=" + key + " bytes=" + size);
+        releaseBatch(key);
     }
 
     /**
@@ -411,19 +598,41 @@ final class TrackDownloader implements AutoCloseable {
     void learnMetadata(MediaTrack track) {
         TrackKey key = TrackKey.of(track);
         if (key == null || track == null || !registry.isDownloaded(key)) return;
-        registry.rememberTitle(key, track.title);
-        registry.rememberThumbnail(key, track.thumbnail);
-        String learnArtist = (track.artist == null || track.artist.trim().isEmpty())
-                ? track.channel : track.artist;
-        if (learnArtist != null && !learnArtist.trim().isEmpty()) registry.rememberArtist(key, learnArtist);
-        if (track.album != null && !track.album.trim().isEmpty()) registry.rememberAlbum(key, track.album);
-        if (track.durationMs > 0L) registry.rememberDuration(key, track.durationMs);
+        // Fill only the gaps: a provider answer that omits a field must not erase
+        // the cover, attribution or duration the sidecar already had, otherwise a
+        // partial repair would make the rounded metadata worse instead of better.
+        String title = firstNonBlank(track.title, registry.titleOf(key));
+        String thumbnail = firstNonBlank(track.thumbnail, registry.thumbnailOf(key));
+        String learnArtist = firstNonBlank(
+                firstNonBlank(track.artist, track.channel), registry.artistOf(key));
+        String album = firstNonBlank(track.album, registry.albumOf(key));
+        long durationMs = track.hasDuration() ? track.durationMs : registry.durationOf(key);
+        boolean changed = title != null && registry.rememberTitle(key, title);
+        changed |= thumbnail != null && registry.rememberThumbnail(key, thumbnail);
+        changed |= learnArtist != null && registry.rememberArtist(key, learnArtist);
+        changed |= album != null && registry.rememberAlbum(key, album);
+        changed |= durationMs > 0L && registry.rememberDuration(key, durationMs);
+        // A provider that repeats what the sidecar already says must not rewrite
+        // the file: repair asks once per remembered identity at startup, and the
+        // write is measured in disk syncs, not in nanoseconds.
+        if (!changed) return;
+        final String storedTitle = title;
+        final String storedThumbnail = thumbnail;
+        final String storedArtist = learnArtist;
+        final String storedAlbum = album;
+        final long storedDuration = durationMs;
         providers.runOffUi(() -> {
             File audio = store.get(key.provider(), key.providerTrackId());
             if (audio == null) return;
             store.register(key.provider(), key.providerTrackId(), audio,
-                    track.title, track.thumbnail, learnArtist, track.album, track.durationMs);
+                    storedTitle, storedThumbnail, storedArtist, storedAlbum, storedDuration);
         });
+    }
+
+    private static String firstNonBlank(String preferred, String fallback) {
+        if (preferred != null && !preferred.trim().isEmpty()) return preferred.trim();
+        if (fallback != null && !fallback.trim().isEmpty()) return fallback.trim();
+        return null;
     }
 
     private String readError() {
@@ -452,10 +661,21 @@ final class TrackDownloader implements AutoCloseable {
      * released.
      */
     boolean hasActiveWork() {
+        synchronized (this) {
+            if (!batchQueue.isEmpty() || !batchRunning.isEmpty()) return true;
+        }
         synchronized (jobs) {
             if (!jobs.isEmpty()) return true;
         }
         return registry.hasActiveWork();
+    }
+
+    /** Current batch counters, for headers and diagnostics. */
+    BatchProgress batchProgress() {
+        synchronized (this) {
+            return new BatchProgress(batchTracked.size(), batchSettled.size(),
+                    batchFailed.size(), batchQueued.size(), batchRunning.size());
+        }
     }
 
     /** A short summary of the recovery budget, for the diagnostics panel. */
@@ -463,6 +683,15 @@ final class TrackDownloader implements AutoCloseable {
 
     @Override public void close() {
         closed = true;
+        synchronized (this) {
+            batchQueue.clear();
+            batchQueued.clear();
+            batchRunning.clear();
+            batchTracked.clear();
+            batchSettled.clear();
+            batchFailed.clear();
+            resolveAttempts.clear();
+        }
         synchronized (jobs) {
             for (Job job : jobs.values()) {
                 TunefoldBridge.cancelDownload(engines.handle(), job.id);

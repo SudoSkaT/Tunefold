@@ -44,12 +44,16 @@ final class ArtworkCache {
     private static final long MEMORY_THUMB_BYTES = 4L * 1024L * 1024L;
     /** Side at or above which a cover is "the big one" and gets its own slots. */
     private static final int BIG_SIDE_PX = 256;
+    /** Source dimensions remembered so a source-limited cover still counts as a hit. */
+    private static final int SOURCE_SIDE_LIMIT = 512;
 
     private final File directory;
     /** The player's covers: few, large, and re-read after every rotation. */
     private final DecodedMemory big = new DecodedMemory(MEMORY_SLOTS, Long.MAX_VALUE);
     /** List covers: many, small, bounded by bytes rather than by count. */
     private final DecodedMemory thumbs = new DecodedMemory(0, MEMORY_THUMB_BYTES);
+    private final LinkedHashMap<String, Integer> sourceSides =
+            new LinkedHashMap<>(16, 0.75f, true);
 
     /**
      * Decoded bitmaps, insertion-ordered, trimmed by whichever bound applies.
@@ -120,6 +124,12 @@ final class ArtworkCache {
         return hit != null ? hit : thumbs.get(identity);
     }
 
+    /** Longest side of the original image for {@code identity}, or zero if unknown. */
+    synchronized int sourceSide(String identity) {
+        Integer side = sourceSides.get(identity);
+        return side == null ? 0 : side;
+    }
+
     /**
      * Remembers {@code bitmap} for {@code identity}, evicting by whichever bound fits
      * its size.
@@ -128,12 +138,22 @@ final class ArtworkCache {
      * decoded small and a cover decoded large cannot end up fighting over the same
      * slots and evicting each other.
      */
-    void rememberDecoded(String identity, android.graphics.Bitmap bitmap) {
+    synchronized void rememberDecoded(String identity, android.graphics.Bitmap bitmap,
+                                      int sourceSide) {
         if (identity == null || bitmap == null) return;
         if (Math.max(bitmap.getWidth(), bitmap.getHeight()) >= BIG_SIDE_PX) {
             big.put(identity, bitmap);
         } else {
             thumbs.put(identity, bitmap);
+        }
+        if (sourceSide > 0) {
+            sourceSides.put(identity, sourceSide);
+            while (sourceSides.size() > SOURCE_SIDE_LIMIT) {
+                java.util.Iterator<String> oldest = sourceSides.keySet().iterator();
+                if (!oldest.hasNext()) break;
+                oldest.next();
+                oldest.remove();
+            }
         }
     }
 
@@ -144,9 +164,10 @@ final class ArtworkCache {
     int coverCount() { return big.size(); }
 
     /** Drops every decoded bitmap; called when the screen goes away. */
-    void forgetDecoded() {
+    synchronized void forgetDecoded() {
         big.clear();
         thumbs.clear();
+        sourceSides.clear();
     }
 
     File getOrDownload(String reference) {

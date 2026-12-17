@@ -80,6 +80,10 @@ final class AudioTrackOutput {
         joinWorker(0);
     }
 
+    boolean isRunning() {
+        return running;
+    }
+
     /** Low-cost diagnostic snapshot of output behaviour. */
     String metrics() {
         return "writes=" + writeCalls.get()
@@ -104,6 +108,7 @@ final class AudioTrackOutput {
     private void pump(long engine, PlaybackTrace trace, Runnable onOutputBegan) {
         AudioTrack localTrack = null;
         boolean trackPlaying = false;
+        long writtenFramesThisTrack = 0;
         int lastUnderruns = 0;
         // Held in a local so firing it needs no locking; cleared after the call.
         Runnable began = onOutputBegan;
@@ -141,6 +146,7 @@ final class AudioTrackOutput {
                         if (state == PlaybackController.LOADING) {
                             message(nonEmptyError(engine, "Decoder finished before audio output started"));
                         } else {
+                            drainToEnd(localTrack, trackPlaying, writtenFramesThisTrack);
                             TunefoldBridge.setOutputState(engine, PlaybackController.STOPPED);
                         }
                         return;
@@ -212,6 +218,7 @@ final class AudioTrackOutput {
                         continue;
                     }
                     writtenFramesTotal.addAndGet(written);
+                    writtenFramesThisTrack += written / 2;
                     offset += written;
                     writtenBytes += written * 2;
                 }
@@ -256,6 +263,21 @@ final class AudioTrackOutput {
                 if (worker == Thread.currentThread()) worker = null;
                 notifyAll();
             }
+        }
+    }
+
+    private void drainToEnd(AudioTrack localTrack, boolean trackPlaying, long writtenFrames) {
+        if (localTrack == null || !trackPlaying || writtenFrames <= 0) return;
+        long deadline = System.nanoTime() + 2_000_000_000L;
+        while (running && System.nanoTime() < deadline) {
+            int played;
+            try {
+                played = localTrack.getPlaybackHeadPosition();
+            } catch (IllegalStateException released) {
+                return;
+            }
+            if ((long) played >= writtenFrames) return;
+            sleepMillis(10);
         }
     }
 

@@ -116,11 +116,11 @@ final class DownloadRegistry {
 
     boolean isActive(MediaTrack track) { return isActive(TrackKey.of(track)); }
 
-    /** True while any identity is resolving or transferring. */
+    /** True while any identity is queued, resolving or transferring. */
     boolean hasActiveWork() {
         synchronized (states) {
             for (DownloadState state : states.values()) {
-                if (state != null && state.isActive()) return true;
+                if (state != null && (state.isActive() || state.isQueued())) return true;
             }
         }
         return false;
@@ -141,10 +141,16 @@ final class DownloadRegistry {
         if (key == null) return false;
         synchronized (states) {
             DownloadState known = states.get(key);
-            if (known != null && known.isActive()) return false;
+            if (known != null && (known.isActive() || known.isQueued())) return false;
             if (known != null && known.isDownloaded()) return false;
         }
         return !isStoredOnDisk(key);
+    }
+
+    /** Accepts an identity into a batch without starting it yet. */
+    DownloadState enqueue(TrackKey key) {
+        return put(key, new DownloadState(key, DownloadState.Phase.QUEUED,
+                0, -1, -1, ""));
     }
 
     /** Marks that source resolution has begun for this identity. */

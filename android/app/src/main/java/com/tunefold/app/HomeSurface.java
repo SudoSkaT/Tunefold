@@ -62,10 +62,6 @@ final class HomeSurface extends SectionSurface {
      */
     private static final int PREVIEW_ROWS = 6;
 
-    private final TrackGroup continueListening;
-    private final TrackGroup startHere;
-    private final TrackGroup liked;
-    private final TrackGroup recommended;
     private final Navigation navigation;
     private final HorizontalScrollView discoveryScroll;
     private final android.widget.LinearLayout discoveryRow;
@@ -88,9 +84,11 @@ final class HomeSurface extends SectionSurface {
     private final android.widget.TextView recommendedTitle;
     private final HorizontalScrollView recommendedScroll;
     private final android.widget.LinearLayout recommendedRow;
-    private final android.widget.TextView recommendedState;
+    private final SectionState recommendedState;
     private String renderedDiscoveryKey = null;
-    private java.util.List<MediaTrack> recommendedTracks = new java.util.ArrayList<>();
+    private String renderedDiscoveryIdentity = null;
+    private DiscoveryTile radioTile;
+    private long discoveryGeneration;
     private String renderedArtistQuery;
     private String renderedAlbumQuery;
     /** The first thing on the screen: who Tunefold is and what the library holds. */
@@ -102,7 +100,7 @@ final class HomeSurface extends SectionSurface {
 
     /** Last inputs the local blocks were derived from; see the note above. */
     private TrackKey renderedActiveKey;
-    private int renderedQueueSize = -1;
+    private String renderedQueueSignature = "";
     private int renderedLikedRevision = -1;
     /** Download set as it was last derived; see the note at its use. */
     private int renderedDownloadsRevision = -1;
@@ -125,11 +123,6 @@ final class HomeSurface extends SectionSurface {
         masthead = new MastheadView(context);
         addView(masthead, new LayoutParams(LayoutParams.MATCH_PARENT,
                 LayoutParams.WRAP_CONTENT));
-        continueListening = group("Sigue escuchando");
-        startHere = group("Empieza aquí");
-        liked = group("L1K3D");
-        recommended = group("Recomendado");
-        recommended.state().setActionHost(() -> loadRecommendations(force = true));
 
         continueTitle = new android.widget.TextView(context);
         continueTitle.setText("Sigue escuchando");
@@ -172,8 +165,9 @@ final class HomeSurface extends SectionSurface {
         recommendedRow.setOrientation(android.widget.LinearLayout.HORIZONTAL);
         recommendedScroll.addView(recommendedRow, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
         addView(recommendedScroll, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-        recommendedState = new android.widget.TextView(context);
-        recommendedState.setTextColor(DesignTokens.Palette.ON_SURFACE_MUTED);
+        recommendedState = new SectionState(context, recommendedScroll);
+        recommendedState.setActionHost(() -> loadRecommendations(true));
+        recommendedState.setAction(Icon.RETRY, "Reintentar");
         addView(recommendedState, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
 
         discoveryTitle = new android.widget.TextView(context);
@@ -213,14 +207,6 @@ final class HomeSurface extends SectionSurface {
         albumsScroll.addView(albumsRow, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
         addView(albumsScroll, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
 
-        // The previews lead to the whole list; the queue does not, because the rest of
-        // it is the player and the player is one tap away in the strip.
-        liked.setAction("Ver todo", () -> navigation.openLiked());
-
-        for (TrackGroup candidate : new TrackGroup[] {continueListening, startHere, liked,
-                recommended}) {
-            candidate.setRangeListener((first, count) -> requestArtwork(candidate));
-        }
     }
 
     /**
@@ -232,11 +218,6 @@ final class HomeSurface extends SectionSurface {
      * full-width strip of its own above the identity.
      */
     void setAccessory(View accessory) { masthead.setAccessory(accessory); }
-
-    private TrackGroup group(String title) {
-        // State machine only: the visible representation is the mosaic rail below.
-        return new TrackGroup(getContext(), title, host.rowPool(), host, host.scrollHost());
-    }
 
     private boolean force;
 
@@ -265,17 +246,10 @@ final class HomeSurface extends SectionSurface {
         int likedRevision = session.libraryRevision();
         applyMasthead(session, snapshot, force);
 
-        continueListening.setActiveTrack(active);
-        liked.setActiveTrack(active);
-        recommended.setActiveTrack(active);
-        startHere.setActiveTrack(active);
-
         // Exactly one of the two top blocks is ever on screen: what is playing, or
         // what could be. Both at once would be the same information twice, which is
         // what this screen is being reorganised to stop doing.
         boolean playing = snapshot.currentTrack != null;
-        continueListening.setVisibleGroup(playing);
-        startHere.setVisibleGroup(!playing);
 
         // "Keep going" is the queue from the current track onwards: it changes when
         // the track or the queue does, and not one single time in between. The
@@ -283,23 +257,20 @@ final class HomeSurface extends SectionSurface {
         // first render — without it the block is drawn once, empty, and stays empty,
         // which is the same bug the downloads view had and the same fix.
         int downloadsRevision = session.downloadsRevision();
-        boolean queueMoved = active != null ? active != renderedActiveKey
-                : snapshot.queue.size() != renderedQueueSize;
+        String queueSignature = queueSignature(snapshot.queue, snapshot.queueIndex, 12);
+        boolean queueMoved = !queueSignature.equals(renderedQueueSignature);
         boolean downloadsMoved = downloadsRevision != renderedDownloadsRevision;
         renderedDownloadsRevision = downloadsRevision;
         if (force || playing != (renderedActiveKey != null) || queueMoved || downloadsMoved) {
             renderedActiveKey = active;
-            renderedQueueSize = snapshot.queue.size();
+            renderedQueueSignature = queueSignature;
             if (playing) {
-                continueTitle.setText("Sigue escuchando");
+                setTitleAction(continueTitle, "Sigue escuchando", null);
                 java.util.List<MediaTrack> cont = continuing();
                 populateSongRail(continueRow, cont, cont);
                 continueState.setText(cont == null || cont.isEmpty() ? "Todavía no hay nada que reproducir." : "");
                 continueScroll.setVisibility(cont == null || cont.isEmpty() ? View.GONE : View.VISIBLE);
-                continueListening.setTitle("Sigue escuchando", snapshot.queue.size());
-                continueListening.show(cont, false);
             } else {
-                continueTitle.setText("Empieza aquí");
                 renderStartHere(session, force);
             }
         }
@@ -308,24 +279,20 @@ final class HomeSurface extends SectionSurface {
         if (force || likedRevision != renderedLikedRevision) {
             renderedLikedRevision = likedRevision;
             List<TrackKey> keys = session.likedKeys();
-            List<MediaTrack> mine = new ArrayList<>();
-            // The whole membership, described: a row may need the track's own
-            // metadata to be playable, and the preview is applied after.
-            for (TrackKey key : keys) {
-                MediaTrack track = session.describeRemembered(key);
-                if (track != null) mine.add(track);
+            int start = previewStart(keys.size(), PREVIEW_ROWS);
+            List<MediaTrack> likedPreview = new ArrayList<>();
+            for (int index = start; index < keys.size(); index++) {
+                MediaTrack track = session.describeRemembered(keys.get(index));
+                if (track != null) likedPreview.add(track);
             }
-            liked.setTitle("L1K3D", keys.size());
-            liked.setAction(keys.size() > PREVIEW_ROWS ? "Ver todo" : null,
-                    () -> navigation.openLiked());
-            java.util.List<MediaTrack> likedPreview = mine.isEmpty() ? new java.util.ArrayList<>()
-                    : preview(mine, PREVIEW_ROWS);
-            if (mine.isEmpty()) {
-                liked.showEmpty("Todavía no hay nada en L1K3D.");
+            if (keys.isEmpty()) {
+                setTitleAction(likedTitle, "L1K3D", null);
                 likedState.setText("Todavía no hay nada en L1K3D.");
                 likedScroll.setVisibility(View.GONE);
             } else {
-                liked.show(likedPreview, false);
+                setTitleAction(likedTitle,
+                        keys.size() > PREVIEW_ROWS ? "L1K3D · Ver todo" : "L1K3D",
+                        keys.size() > PREVIEW_ROWS ? navigation::openLiked : null);
                 populateSongRail(likedRow, likedPreview, likedPreview);
                 likedState.setText("");
                 likedScroll.setVisibility(View.VISIBLE);
@@ -336,14 +303,13 @@ final class HomeSurface extends SectionSurface {
 
         MediaTrack current = snapshot.currentTrack;
         if (current == null) {
-            if (recommended.isVisibleGroup()) recommended.setVisibleGroup(false);
             recommendedTitle.setVisibility(View.GONE);
-            recommendedScroll.setVisibility(View.GONE);
-            recommendedState.setText("");
+            recommendedState.setVisibility(View.GONE);
             recommendationsFor = null;
             return;
         }
         recommendedTitle.setVisibility(View.VISIBLE);
+        recommendedState.setVisibility(View.VISIBLE);
         loadRecommendations(force = false);
     }
 
@@ -363,22 +329,22 @@ final class HomeSurface extends SectionSurface {
      * tracks the app has never been told about.
      */
     private void renderStartHere(PlaybackSession session, boolean force) {
-        List<MediaTrack> saved = new ArrayList<>(session.downloadedTracks());
-        if (saved.isEmpty()) {
-            startHere.setTitle("Empieza aquí", SectionHeader.NO_COUNT);
-            startHere.setAction(null, null);
-            startHere.showAction("Todavía no hay nada que reproducir. Busca algo y "
-                    + "empieza por ahí.", "Abre la búsqueda", Icon.SEARCH,
-                    () -> navigation.openSearch());
+        List<TrackKey> keys = session.downloadedKeys();
+        if (keys.isEmpty()) {
+            setTitleAction(continueTitle, "Empieza aquí", null);
             continueState.setText("Todavía no hay nada que reproducir. Busca algo y empieza por ahí.");
             continueScroll.setVisibility(View.GONE);
             return;
         }
-        startHere.setTitle("Empieza aquí", saved.size());
-        startHere.setAction(saved.size() > PREVIEW_ROWS ? "Ver descargas" : null,
-                () -> navigation.openDownloads());
-        List<MediaTrack> previewSaved = preview(saved, PREVIEW_ROWS);
-        startHere.show(previewSaved, false);
+        setTitleAction(continueTitle,
+                keys.size() > PREVIEW_ROWS ? "Empieza aquí · Ver descargas" : "Empieza aquí",
+                keys.size() > PREVIEW_ROWS ? navigation::openDownloads : null);
+        int start = previewStart(keys.size(), PREVIEW_ROWS);
+        List<MediaTrack> previewSaved = new ArrayList<>();
+        for (int index = start; index < keys.size(); index++) {
+            MediaTrack track = session.describeRemembered(keys.get(index));
+            if (track != null) previewSaved.add(track);
+        }
         populateSongRail(continueRow, previewSaved, previewSaved);
         continueState.setText("");
         continueScroll.setVisibility(View.VISIBLE);
@@ -494,14 +460,21 @@ final class HomeSurface extends SectionSurface {
         return albumsFrom(tracks);
     }
 
+    static int previewStart(int size, int limit) {
+        int count = Math.max(0, size);
+        if (limit <= 0) return count;
+        return Math.max(0, count - limit);
+    }
+
     static java.util.List<MediaTrack> preview(java.util.List<MediaTrack> all, int limit) {
         java.util.List<MediaTrack> source = all == null ? java.util.Collections.emptyList()
                 : all;
         // A block that shows nothing is empty; it is not a block that shows
         // everything because someone asked for zero rows.
         if (limit <= 0) return java.util.Collections.emptyList();
-        if (source.size() <= limit) return source;
-        return new ArrayList<>(source.subList(source.size() - limit, source.size()));
+        int start = previewStart(source.size(), limit);
+        if (start <= 0) return source;
+        return new ArrayList<>(source.subList(start, source.size()));
     }
 
     /** The queue from the current track onwards: what "keep going" means. */
@@ -520,16 +493,36 @@ final class HomeSurface extends SectionSurface {
         return tracks;
     }
 
+    private static void setTitleAction(android.widget.TextView title, CharSequence text,
+            Runnable action) {
+        title.setText(text);
+        boolean enabled = action != null;
+        title.setClickable(enabled);
+        title.setFocusable(enabled);
+        title.setOnClickListener(enabled ? v -> action.run() : null);
+    }
+
     private void renderDiscovery(PlaybackSession session, PlaybackSession.Snapshot snapshot, boolean force) {
         MediaTrack current = snapshot.currentTrack;
-        String key = current == null ? "none" : identityOf(current);
-        if (!force && key.equals(renderedDiscoveryKey)) return;
-        renderedDiscoveryKey = key;
-        discoveryRow.removeAllViews();
-        artistsRow.removeAllViews();
-        albumsRow.removeAllViews();
+        String identity = current == null ? "none" : identityOf(current);
+        String signature = current == null ? "none"
+                : identity + "\n" + current.title + "\n" + current.artist + "\n"
+                        + current.channel + "\n" + current.album + "\n"
+                        + current.thumbnail + "\n" + session.radioOn();
+        boolean identityChanged = !identity.equals(renderedDiscoveryIdentity);
+        if (!force && signature.equals(renderedDiscoveryKey)) return;
+        if (identityChanged) {
+            renderedDiscoveryIdentity = identity;
+            discoveryGeneration++;
+        }
+        renderedDiscoveryKey = signature;
+        long generation = discoveryGeneration;
 
         if (current == null) {
+            discoveryRow.removeAllViews();
+            artistsRow.removeAllViews();
+            albumsRow.removeAllViews();
+            radioTile = null;
             discoveryTitle.setVisibility(View.GONE);
             discoveryScroll.setVisibility(View.GONE);
             artistsTitle.setVisibility(View.GONE);
@@ -543,33 +536,50 @@ final class HomeSurface extends SectionSurface {
         discoveryTitle.setVisibility(View.VISIBLE);
         discoveryScroll.setVisibility(View.VISIBLE);
 
-        DiscoveryTile radio = new DiscoveryTile(getContext());
-        radio.setVariant(DiscoveryTile.Variant.FEATURED);
-        radio.setTitle(session.radioOn() ? "Detener radio" : "Radio");
-        radio.setSubtitle(current.title);
-        radio.setCategory("Estación");
-        if (!current.thumbnail.isEmpty()) radio.artwork().expectCover(current.thumbnail);
-        ((MainActivity) getContext()).loadTileArtwork(current, radio.artwork());
-        radio.setOnClickListener(v -> {
+        MainActivity activity = (MainActivity) getContext();
+        String radioIdentity = identityOf(current);
+        boolean radioChanged = radioTile == null || !radioIdentity.equals(radioTile.identity());
+        if (radioChanged) {
+            discoveryRow.removeAllViews();
+            radioTile = new DiscoveryTile(getContext());
+            radioTile.setVariant(DiscoveryTile.Variant.FEATURED);
+            discoveryRow.addView(radioTile, new android.widget.LinearLayout.LayoutParams(DesignTokens.dp(160),
+                    android.widget.LinearLayout.LayoutParams.WRAP_CONTENT));
+        }
+        radioTile.setTitle(session.radioOn() ? "Detener radio" : "Radio");
+        radioTile.setSubtitle(current.title);
+        radioTile.setCategory("Estación");
+        boolean radioCoverChanged = radioChanged || !current.thumbnail.equals(radioTile.coverSource());
+        if (radioCoverChanged) {
+            radioTile.setCoverSource(current.thumbnail);
+            radioTile.artwork().expectCover(radioIdentity);
+            if (!current.thumbnail.isEmpty()) activity.loadTileArtwork(current, radioTile.artwork());
+        }
+        radioTile.setOnClickListener(v -> {
             if (session.radioOn()) session.setRadioEnabled(false);
             else session.setRadioEnabled(true);
         });
-        discoveryRow.addView(radio, new android.widget.LinearLayout.LayoutParams(DesignTokens.dp(160),
-                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT));
 
         // Artistas reales.
         String artistQuery = current.artist == null ? "" : current.artist.trim();
         if (artistQuery.isEmpty()) artistQuery = current.channel == null ? "" : current.channel.trim();
         if (!artistQuery.equals(renderedArtistQuery)) {
-            renderedArtistQuery = artistQuery;
+            final String requestedArtist = artistQuery;
+            renderedArtistQuery = requestedArtist;
             artistsRow.removeAllViews();
-            if (artistQuery.isEmpty()) {
+            if (requestedArtist.isEmpty()) {
                 artistsTitle.setVisibility(View.GONE);
                 artistsScroll.setVisibility(View.GONE);
             } else {
                 artistsTitle.setVisibility(View.VISIBLE);
                 artistsScroll.setVisibility(View.VISIBLE);
-                ((MainActivity) getContext()).loadHomeArtists(artistQuery, tracks -> {
+                activity.loadHomeArtists(requestedArtist, tracks -> {
+                    if (generation != discoveryGeneration
+                            || !requestedArtist.equals(renderedArtistQuery)) return;
+                    if (getVisibility() != View.VISIBLE) {
+                        renderedArtistQuery = null;
+                        return;
+                    }
                     artistsRow.removeAllViews();
                     if (tracks == null || tracks.isEmpty()) {
                         artistsTitle.setVisibility(View.GONE);
@@ -583,8 +593,8 @@ final class HomeSurface extends SectionSurface {
                         tile.setSubtitle("Artista");
                         tile.setCategory("Artista");
                         if (!a.thumbnail.isEmpty()) tile.artwork().expectCover(a.thumbnail);
-                        ((MainActivity) getContext()).loadTileArtwork(a, tile.artwork());
-                        tile.setOnClickListener(v -> ((MainActivity) getContext()).openArtistDetail(a));
+                        activity.loadTileArtwork(a, tile.artwork());
+                        tile.setOnClickListener(v -> activity.openArtistDetail(a));
                         artistsRow.addView(tile, new android.widget.LinearLayout.LayoutParams(DesignTokens.dp(120),
                                 android.widget.LinearLayout.LayoutParams.WRAP_CONTENT));
                     }
@@ -596,15 +606,22 @@ final class HomeSurface extends SectionSurface {
         String albumQuery = current.album == null ? "" : current.album.trim();
         if (albumQuery.isEmpty()) albumQuery = current.title == null ? "" : current.title.trim();
         if (!albumQuery.equals(renderedAlbumQuery)) {
-            renderedAlbumQuery = albumQuery;
+            final String requestedAlbum = albumQuery;
+            renderedAlbumQuery = requestedAlbum;
             albumsRow.removeAllViews();
-            if (albumQuery.isEmpty()) {
+            if (requestedAlbum.isEmpty()) {
                 albumsTitle.setVisibility(View.GONE);
                 albumsScroll.setVisibility(View.GONE);
             } else {
                 albumsTitle.setVisibility(View.VISIBLE);
                 albumsScroll.setVisibility(View.VISIBLE);
-                ((MainActivity) getContext()).loadHomeAlbums(albumQuery, tracks -> {
+                activity.loadHomeAlbums(requestedAlbum, tracks -> {
+                    if (generation != discoveryGeneration
+                            || !requestedAlbum.equals(renderedAlbumQuery)) return;
+                    if (getVisibility() != View.VISIBLE) {
+                        renderedAlbumQuery = null;
+                        return;
+                    }
                     albumsRow.removeAllViews();
                     if (tracks == null || tracks.isEmpty()) {
                         albumsTitle.setVisibility(View.GONE);
@@ -618,8 +635,8 @@ final class HomeSurface extends SectionSurface {
                         tile.setSubtitle(a.artist == null ? "" : a.artist);
                         tile.setCategory("Álbum");
                         if (!a.thumbnail.isEmpty()) tile.artwork().expectCover(a.thumbnail);
-                        ((MainActivity) getContext()).loadTileArtwork(a, tile.artwork());
-                        tile.setOnClickListener(v -> ((MainActivity) getContext()).openAlbumDetail(a));
+                        activity.loadTileArtwork(a, tile.artwork());
+                        tile.setOnClickListener(v -> activity.openAlbumDetail(a));
                         albumsRow.addView(tile, new android.widget.LinearLayout.LayoutParams(DesignTokens.dp(120),
                                 android.widget.LinearLayout.LayoutParams.WRAP_CONTENT));
                     }
@@ -635,16 +652,36 @@ final class HomeSurface extends SectionSurface {
      * fix it, rather than an error screen over a surface that works.
      */
     private void populateSongRail(android.widget.LinearLayout row, java.util.List<MediaTrack> tracks, java.util.List<MediaTrack> playList) {
+        if (tracks == null || tracks.isEmpty()) {
+            row.removeAllViews();
+            return;
+        }
+        java.util.Map<String, DiscoveryTile> reusable = new java.util.HashMap<>();
+        for (int i = 0; i < row.getChildCount(); i++) {
+            View child = row.getChildAt(i);
+            if (child instanceof DiscoveryTile) {
+                DiscoveryTile tile = (DiscoveryTile) child;
+                if (!tile.identity().isEmpty()) reusable.put(tile.identity(), tile);
+            }
+        }
         row.removeAllViews();
-        if (tracks == null || tracks.isEmpty()) return;
+        MainActivity activity = (MainActivity) getContext();
         for (MediaTrack track : tracks) {
             if (track == null) continue;
-            DiscoveryTile tile = new DiscoveryTile(getContext());
+            String identity = identityOf(track);
+            DiscoveryTile tile = reusable.remove(identity);
+            if (tile == null) tile = new DiscoveryTile(getContext());
+            boolean identityChanged = !identity.equals(tile.identity());
+            boolean coverChanged = !track.thumbnail.equals(tile.coverSource());
+            tile.setIdentity(identity);
+            tile.setCoverSource(track.thumbnail);
             tile.setTitle(track.title);
             tile.setSubtitle(track.artist == null || track.artist.isEmpty() ? track.channel : track.artist);
             tile.setCategory("Canción");
-            if (track.thumbnail != null && !track.thumbnail.isEmpty()) tile.artwork().expectCover(track.thumbnail);
-            ((MainActivity) getContext()).loadTileArtwork(track, tile.artwork());
+            if (identityChanged || (coverChanged && !track.thumbnail.isEmpty())) {
+                tile.artwork().expectCover(identity);
+                if (!track.thumbnail.isEmpty()) activity.loadTileArtwork(track, tile.artwork());
+            }
             tile.setOnClickListener(v -> {
                 PlaybackSession s = session();
                 if (s != null && playList != null) s.playList(playList, track);
@@ -662,50 +699,30 @@ final class HomeSurface extends SectionSurface {
         String identity = identityOf(current);
         if (!retry && identity.equals(recommendationsFor)) return;
         recommendationsFor = identity;
-        recommended.setVisibleGroup(true);
-        recommended.showLoading();
-        recommendedState.setText("Cargando…");
-        recommendedScroll.setVisibility(View.GONE);
-        recommendedRow.removeAllViews();
+        recommendedState.show(SectionState.Phase.LOADING, "Cargando…", false);
         session.recommendationsForHome(current, (candidates, error) -> {
-            if (getVisibility() != View.VISIBLE) return;
+            if (!identity.equals(recommendationsFor)) return;
+            if (getVisibility() != View.VISIBLE) {
+                recommendationsFor = null;
+                return;
+            }
             if (error != null) {
-                recommended.showError(error, () -> loadRecommendations(true));
-                recommendedState.setText(error);
-                recommendedScroll.setVisibility(View.GONE);
+                recommendedState.show(SectionState.Phase.ERROR, error, true);
                 return;
             }
             List<MediaTrack> tracks = candidates == null ? new ArrayList<>() : candidates;
-            recommendedTracks = new ArrayList<>(tracks);
-            recommended.setTitle("Recomendado", tracks.size());
-            recommended.show(tracks, false);
             populateSongRail(recommendedRow, tracks, tracks);
-            recommendedState.setText(tracks.isEmpty() ? "Sin recomendaciones todavía." : "");
-            recommendedScroll.setVisibility(tracks.isEmpty() ? View.GONE : View.VISIBLE);
+            recommendedState.show(tracks.isEmpty() ? SectionState.Phase.EMPTY
+                            : SectionState.Phase.CONTENT,
+                    tracks.isEmpty() ? "Sin recomendaciones todavía." : "", false);
             PlaybackSession s = session();
-            if (s != null) renderDiscovery(s, s.snapshot(), true);
+            if (s != null) renderDiscovery(s, s.snapshot(), false);
         });
     }
 
-    /** Asks for the covers of the rows that are actually on screen. */
-    private void requestArtwork(TrackGroup group) {
-        TrackKey active = session() == null ? null : session().snapshot().currentKey;
-        group.setActiveTrack(active);
-    }
+    @Override void setActiveKey(TrackKey key) { }
 
-    @Override void setActiveKey(TrackKey key) {
-        continueListening.setActiveTrack(key);
-        startHere.setActiveTrack(key);
-        liked.setActiveTrack(key);
-        recommended.setActiveTrack(key);
-    }
-
-    @Override void refresh() {
-        continueListening.refresh();
-        startHere.refresh();
-        liked.refresh();
-        recommended.refresh();
-    }
+    @Override void refresh() { }
 
     @Override MediaTrack activeTrack() {
         return session() == null ? null : session().snapshot().currentTrack;
@@ -718,5 +735,25 @@ final class HomeSurface extends SectionSurface {
     private static String identityOf(MediaTrack track) {
         TrackKey key = track.key();
         return key == null ? "" : key.toString();
+    }
+
+    static String queueSignature(PlaybackQueue queue, int index, int limit) {
+        if (queue == null || index < 0 || index >= queue.size() || limit <= 0) return "";
+        int end = Math.min(queue.size(), index + limit);
+        StringBuilder out = new StringBuilder();
+        for (int i = index; i < end; i++) {
+            if (out.length() > 0) out.append('\n');
+            MediaTrack track = queue.at(i);
+            if (track == null) {
+                out.append("");
+            } else {
+                out.append(identityOf(track)).append('|')
+                        .append(track.title).append('|')
+                        .append(track.artist).append('|')
+                        .append(track.channel).append('|')
+                        .append(track.thumbnail);
+            }
+        }
+        return out.toString();
     }
 }

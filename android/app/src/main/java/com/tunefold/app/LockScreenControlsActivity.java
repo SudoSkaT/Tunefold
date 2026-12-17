@@ -142,6 +142,15 @@ public final class LockScreenControlsActivity extends Activity {
             @Override public void onStopRadio() {
                 if (session != null) session.setRadioEnabled(false);
             }
+
+            @Override public void onShuffleRadio() {
+                if (session != null && session.shuffleQueueFromCurrent()) render();
+            }
+
+            @Override public void onDownloadRadio() {
+                if (session == null || downloader == null) return;
+                downloader.startAll(session.snapshot().queue.snapshot());
+            }
         });
         controls.setQueuedTrackChosen(new NowPlayingView.QueuedTrackChosen() {
             @Override public void onQueuedTrackChosen(MediaTrack track) {
@@ -294,10 +303,13 @@ public final class LockScreenControlsActivity extends Activity {
         controls.applyLibraryState(snapshot);
         controls.applyDownloadState(snapshot);
         controls.applyError(snapshot);
-        controls.setUpNextFrom(snapshot.queue, snapshot.currentKey);
+        if (snapshot.queue.revision() != queueRenderedRevision) {
+            queueRenderedRevision = snapshot.queue.revision();
+            controls.setUpNextFrom(snapshot.queue, snapshot.currentKey);
+            loadQueueArtwork();
+        }
         controls.applyRadio(session.radioOn(), session.radioLabel());
         loadArtwork(snapshot.currentTrack);
-        loadQueueArtwork();
         requestLyrics(snapshot);
         requestRecommendations(snapshot);
         syncVisualTick();
@@ -305,6 +317,7 @@ public final class LockScreenControlsActivity extends Activity {
 
     /** Covers of the Sigue window, once per window; never on the UI thread. */
     private String queueArtKey = "";
+    private int queueRenderedRevision = -1;
 
     private void loadQueueArtwork() {
         if (providers == null) return;

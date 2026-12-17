@@ -194,6 +194,7 @@ final class TrackList extends ViewGroup {
      */
     void submit(List<MediaTrack> value) {
         if (sameTracks(tracks, value)) {
+            reconcile(value);
             // Same content, but the viewport may have moved since the last window:
             // the host still gets to say what is visible.
             if (host != null) host.refreshWindow(this);
@@ -233,6 +234,28 @@ final class TrackList extends ViewGroup {
             if (one == null ? two != null : !one.equals(two)) return false;
         }
         return true;
+    }
+
+    static boolean metadataChanged(MediaTrack left, MediaTrack right) {
+        if (left == right) return false;
+        if (left == null || right == null) return true;
+        return !left.title.equals(right.title)
+                || !left.artist.equals(right.artist)
+                || !left.channel.equals(right.channel)
+                || !left.album.equals(right.album)
+                || left.durationMs != right.durationMs
+                || !left.thumbnail.equals(right.thumbnail)
+                || !left.providerUrl.equals(right.providerUrl);
+    }
+
+    private void reconcile(List<MediaTrack> value) {
+        if (value != null) {
+            for (int i = 0; i < tracks.size(); i++) tracks.set(i, value.get(i));
+        }
+        for (int i = 0; i < bound.size(); i++) {
+            MediaTrack track = tracks.get(first + i);
+            bound.get(i).update(track, isLiked(track), downloadOf(track));
+        }
     }
 
     /** How many tracks this list holds, whether or not they are built. */

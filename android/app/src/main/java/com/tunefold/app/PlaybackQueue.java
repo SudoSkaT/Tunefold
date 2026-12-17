@@ -45,11 +45,21 @@ final class PlaybackQueue {
     private int currentIndex = -1;
     private boolean autoplayEnabled = true;
     private RepeatMode repeatMode = RepeatMode.OFF;
+    private int revision;
 
     /** Lock guarding every field. Callers hold it across read-modify-write. */
     Object lock() { return mutex; }
 
     // ------------------------------------------------------------- inspection
+
+    /**
+     * Changes whenever the entries or the cursor do.
+     *
+     * <p>A screen that re-renders on a timer can compare this number instead of
+     * rebuilding the same "Sigue" list and its artwork identities on every
+     * notification, including the 5 Hz download-progress ones.
+     */
+    int revision() { synchronized (mutex) { return revision; } }
 
     boolean isEmpty() { synchronized (mutex) { return items.isEmpty(); } }
 
@@ -118,6 +128,7 @@ final class PlaybackQueue {
                 if (key.equals(TrackKey.of(items.get(index)))) return -1;
             }
             items.add(track);
+            revision++;
             return items.size() - 1;
         }
     }
@@ -128,9 +139,14 @@ final class PlaybackQueue {
         if (key == null) return;
         synchronized (mutex) {
             int existing = indexOf(key);
-            if (existing >= 0) { currentIndex = existing; return; }
+            if (existing >= 0) {
+                if (currentIndex != existing) revision++;
+                currentIndex = existing;
+                return;
+            }
             items.add(track);
             currentIndex = items.size() - 1;
+            revision++;
         }
     }
 
@@ -140,15 +156,40 @@ final class PlaybackQueue {
         if (key == null) return -1;
         synchronized (mutex) {
             int existing = indexOf(key);
-            if (existing >= 0) { currentIndex = existing; return existing; }
+            if (existing >= 0) {
+                if (currentIndex != existing) revision++;
+                currentIndex = existing;
+                return existing;
+            }
             items.add(track);
             currentIndex = items.size() - 1;
+            revision++;
             return currentIndex;
+        }
+    }
+
+    /**
+     * Replaces the current entry when it still has the same identity.
+     *
+     * <p>Used to install a metadata-completed copy without moving the cursor or
+     * duplicating the item. A concurrent queue change wins: the replacement is
+     * refused when the current identity no longer matches.
+     */
+    boolean replaceCurrent(MediaTrack track) {
+        TrackKey key = TrackKey.of(track);
+        if (key == null) return false;
+        synchronized (mutex) {
+            if (currentIndex < 0 || currentIndex >= items.size()) return false;
+            if (!key.equals(TrackKey.of(items.get(currentIndex)))) return false;
+            items.set(currentIndex, track);
+            revision++;
+            return true;
         }
     }
 
     void clear() {
         synchronized (mutex) {
+            if (!items.isEmpty() || currentIndex != -1) revision++;
             items.clear();
             currentIndex = -1;
         }
@@ -175,6 +216,7 @@ final class PlaybackQueue {
      */
     int replaceWith(List<MediaTrack> tracks, TrackKey start) {
         synchronized (mutex) {
+            revision++;
             items.clear();
             currentIndex = -1;
             if (tracks != null) {
@@ -213,6 +255,7 @@ final class PlaybackQueue {
                 items.add(track);
                 added++;
             }
+            if (added > 0) revision++;
             return added;
         }
     }
@@ -224,6 +267,7 @@ final class PlaybackQueue {
             int index = indexOf(key);
             if (index < 0) return false;
             items.remove(index);
+            revision++;
             if (currentIndex == index) {
                 // The removed item was current: fall back to whatever now sits
                 // at this position, else the previous one.
@@ -295,6 +339,7 @@ final class PlaybackQueue {
     boolean moveTo(int index) {
         synchronized (mutex) {
             if (index < 0 || index >= items.size()) return false;
+            if (currentIndex != index) revision++;
             currentIndex = index;
             return true;
         }
@@ -307,6 +352,7 @@ final class PlaybackQueue {
         synchronized (mutex) {
             int index = indexOf(TrackKey.of(next));
             if (index < 0) return false;
+            if (currentIndex != index) revision++;
             currentIndex = index;
             return true;
         }
@@ -319,6 +365,7 @@ final class PlaybackQueue {
             int previous = currentIndex - 1;
             if (previous < 0) previous = repeatMode == RepeatMode.ALL ? items.size() - 1 : -1;
             if (previous < 0) return false;
+            if (currentIndex != previous) revision++;
             currentIndex = previous;
             return true;
         }
@@ -336,7 +383,9 @@ final class PlaybackQueue {
             int before = items.size();
             items.removeIf(track -> keys.contains(TrackKey.of(track)));
             currentIndex = clampCurrent();
-            return before - items.size();
+            int removed = before - items.size();
+            if (removed > 0) revision++;
+            return removed;
         }
     }
 

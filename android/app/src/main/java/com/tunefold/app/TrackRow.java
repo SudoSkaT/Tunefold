@@ -243,6 +243,28 @@ final class TrackRow extends LinearLayout {
         requestCover();
     }
 
+    void update(MediaTrack value, boolean isLiked, DownloadState download) {
+        if (value == null) return;
+        TrackKey next = value.key();
+        boolean sameKey = key == null ? next == null : key.equals(next);
+        if (!sameKey || next == null) {
+            bind(value, isLiked, download);
+            return;
+        }
+        boolean changed = TrackList.metadataChanged(track, value);
+        String previousThumbnail = track == null ? "" : track.thumbnail;
+        track = value;
+        if (changed) {
+            applyText();
+            applyDuration();
+            if (!previousThumbnail.equals(value.thumbnail) && !value.thumbnail.isEmpty()) {
+                requestCover();
+            }
+        }
+        applyLike(isLiked);
+        applyDownload(download);
+    }
+
     /**
      * Asks for the cover of whatever this row now shows.
      *
@@ -322,6 +344,7 @@ final class TrackRow extends LinearLayout {
     static CharSequence statusOf(DownloadState.Phase phase, int percent, boolean liked) {
         String word;
         switch (phase) {
+            case QUEUED: word = "QUEUED"; break;
             case RESOLVING_SOURCE: word = "PREPARING"; break;
             case DOWNLOADING:
                 word = percent >= 0 ? "SAVING " + percent + "%" : "SAVING";
@@ -341,6 +364,11 @@ final class TrackRow extends LinearLayout {
     static CharSequence statusOf(MediaTrack track, DownloadState.Phase phase, int percent,
             boolean liked) {
         CharSequence base = statusOf(phase, percent, liked);
+        if (track != null && base != null && "LIKED".contentEquals(base)
+                && ("Playlist".equals(track.provider) || "Album".equals(track.provider))) {
+            // A saved list is not a liked song; the same membership bit means "saved".
+            return "SAVED";
+        }
         if (track != null && track.isLocal() && (base == null || base.length() == 0)) {
             return "DESCARGADO";
         }
@@ -355,12 +383,13 @@ final class TrackRow extends LinearLayout {
      */
     private void applyDuration() {
         long milliseconds = track == null ? -1L : track.durationMs;
-        CharSequence next = milliseconds > 0L
+        CharSequence next = TimeFormat.known(milliseconds)
                 ? TimeFormat.time(milliseconds) : "";
         if (TextUtils.equals(next, renderedDuration)) return;
         renderedDuration = next;
         duration.setText(renderedDuration);
         duration.setVisibility(renderedDuration.length() == 0 ? View.GONE : View.VISIBLE);
+        applyDescription();
     }
 
     private void applyIdentity() {
@@ -424,6 +453,7 @@ final class TrackRow extends LinearLayout {
      */
     private static CharSequence downloadDescription(DownloadState.Phase phase, int percent) {
         switch (phase) {
+            case QUEUED: return "Queued for download. Double tap to cancel.";
             case RESOLVING_SOURCE: return "Preparing download. Double tap to cancel.";
             case DOWNLOADING:
                 return percent >= 0
@@ -441,6 +471,7 @@ final class TrackRow extends LinearLayout {
         switch (phase) {
             case COMPLETED:
             case ALREADY_DOWNLOADED: return Icon.DOWNLOADED;
+            case QUEUED:
             case DOWNLOADING:
             case RESOLVING_SOURCE: return Icon.DOWNLOAD;
             case FAILED:
@@ -451,6 +482,7 @@ final class TrackRow extends LinearLayout {
 
     private static SecondaryActionButton.Phase phaseFor(DownloadState.Phase phase) {
         switch (phase) {
+            case QUEUED:
             case RESOLVING_SOURCE: return SecondaryActionButton.Phase.PENDING;
             case DOWNLOADING: return SecondaryActionButton.Phase.RUNNING;
             case COMPLETED:

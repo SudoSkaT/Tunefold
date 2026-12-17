@@ -61,6 +61,9 @@ public class TimeFormatTest {
 
     @Test public void unknownDurationUsesTheSharedSentinel() {
         assertEquals(-1L, TimeFormat.UNKNOWN);
+        assertEquals(false, TimeFormat.known(TimeFormat.UNKNOWN));
+        assertEquals(false, TimeFormat.known(0L));
+        assertEquals(true, TimeFormat.known(1L));
     }
 
     @Test public void bytesScaleToKilobytesThenMegabytes() {

@@ -49,6 +49,7 @@ public final class ForegroundPlaybackService extends Service {
         controller = new PlaybackController(this::onControllerChanged);
         library = new Library(new java.io.File(getFilesDir(), "library"));
         library.load();
+        PoTokenBridge.initialize(getApplicationContext());
         providers = new ProviderRegistry();
         // Listening feedback for the shared ranker (Fase 5): the app owns the
         // file; the .so is stateless and receives it per call.
@@ -159,7 +160,7 @@ public final class ForegroundPlaybackService extends Service {
         TrackDownloader downloads = downloader;
         if (track == null || downloads == null) return;
         DownloadState state = downloads.stateOf(track);
-        if (state.isActive()) downloads.cancel(track);
+        if (state.isActive() || state.isQueued()) downloads.cancel(track);
         else if (state.isRetryable()) downloads.retry(track);
         else if (state.isDownloaded()) {
             Log.i(TAG, "event=DOWNLOAD_ALREADY_EXISTS id=" + track.key());
@@ -167,6 +168,9 @@ public final class ForegroundPlaybackService extends Service {
     }
 
     @Override public IBinder onBind(Intent intent) { return binder; }
+
+    /** Current session, read by the notification when artwork finishes decoding. */
+    PlaybackSession session() { return session; }
 
     /** Polls the engine so state, position and the notification stay live. */
     private final Runnable poll = new Runnable() {

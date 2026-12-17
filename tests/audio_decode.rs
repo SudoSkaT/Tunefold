@@ -107,6 +107,16 @@ fn mp4_with_program_config_decodes() {
     assert_stereo_44k("tests/fixtures/audio/pce.m4a");
 }
 
+#[test]
+fn mp4_pce_six_channels_decodes() {
+    let decoded =
+        decode(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/pce51.m4a"));
+    assert_eq!(decoded.spec.rate, 44_100);
+    assert_eq!(decoded.spec.channels.count(), 6);
+    assert!(decoded.frames >= 44_100);
+    assert!(decoded.packets > 1);
+}
+
 fn source_frames() -> Vec<Vec<u8>> {
     let data =
         std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/plain.aac"))

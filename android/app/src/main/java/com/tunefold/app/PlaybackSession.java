@@ -94,6 +94,8 @@ final class PlaybackSession {
      * predictable.
      */
     private final java.util.Set<Observer> observers = new java.util.LinkedHashSet<>();
+    /** Coalesces a burst of learned metadata into one UI notification. */
+    private boolean metadataNotifyScheduled;
 
     private TrackDownloader downloader;
     private PlaybackState state = PlaybackState.IDLE;
@@ -255,7 +257,7 @@ final class PlaybackSession {
     PlaybackPosition readPosition(PlaybackPosition out) {
         MediaTrack track = queue.current();
         out.set(track == null ? null : track.key(), positionMs(),
-                track == null ? 0L : track.durationMs);
+                track == null ? 0L : durationOf(track));
         return out;
     }
 
@@ -274,6 +276,7 @@ final class PlaybackSession {
         // One track is a list of one: playing something replaces the queue rather than
         // appending to whatever was there, so "continue listening" is what the user
         // last chose to play and not an accumulation of everything they ever tapped.
+        track = completeTrack(track);
         queue.replaceWith(Collections.singletonList(track), track.key());
         startCurrent();
     }
@@ -297,18 +300,69 @@ final class PlaybackSession {
                     "Track has no identity"));
             return;
         }
-        if (tracks == null || queue.replaceWith(tracks, selected.key()) < 0) play(selected);
-        else {
+        if (tracks == null || queue.replaceWith(completeTracks(tracks), selected.key()) < 0) {
+            play(selected);
+        } else {
             // An explicit list ends the radio like an explicit track does.
             endRadioForManualPlay();
             startCurrent();
         }
     }
 
+    /**
+     * Reorders a generated station around what is already playing.
+     *
+     * <p>The current track stays first and the audio never restarts: only what
+     * comes next is shuffled, which is what "aleatorio" means for a list that is
+     * still being generated.
+     *
+     * @return {@code true} when there was more than one entry to reorder
+     */
+    boolean shuffleQueueFromCurrent() {
+        if (!radioOn) return false;
+        MediaTrack current = queue.current();
+        TrackKey key = current == null ? null : current.key();
+        if (key == null) return false;
+        List<MediaTrack> ordered = shuffledKeepingCurrent(
+                queue.snapshot(), key, new java.util.Random());
+        if (ordered.size() <= 1) return false;
+        queue.replaceWith(ordered, key);
+        PlaybackTrace.markCurrent(PlaybackTrace.QUEUE_NEXT, "radio-shuffle");
+        notifyChanged();
+        return true;
+    }
+
+    /**
+     * Shuffles everything except the current entry, which stays where it plays.
+     *
+     * <p>Pure and injectable so the order rule is a unit test rather than a device
+     * rehearsal. When {@code current} is absent the list is simply shuffled.
+     */
+    static List<MediaTrack> shuffledKeepingCurrent(List<MediaTrack> tracks,
+            TrackKey current, java.util.Random random) {
+        List<MediaTrack> out = new ArrayList<>();
+        if (tracks == null) return out;
+        MediaTrack first = null;
+        List<MediaTrack> rest = new ArrayList<>();
+        for (MediaTrack track : tracks) {
+            if (track == null) continue;
+            if (first == null && current != null && current.equals(TrackKey.of(track))) {
+                first = track;
+            } else {
+                rest.add(track);
+            }
+        }
+        if (random == null) Collections.shuffle(rest);
+        else Collections.shuffle(rest, random);
+        if (first != null) out.add(first);
+        out.addAll(rest);
+        return out;
+    }
+
     /** Appends to the queue without interrupting playback. */
     void enqueue(MediaTrack track) {
         if (track == null) return;
-        if (queue.append(track) >= 0) notifyChanged();
+        if (queue.append(completeTrack(track)) >= 0) notifyChanged();
     }
 
     /** Whether this identity is somewhere in the queue, playing or not. */
@@ -378,7 +432,8 @@ final class PlaybackSession {
                         "Track has no identity"));
                 return;
             }
-            queue.replaceWith(Collections.singletonList(track), track.key());
+            MediaTrack completed = completeTrack(track);
+            queue.replaceWith(Collections.singletonList(completed), completed.key());
             startCurrent();
         });
     }
@@ -442,14 +497,14 @@ final class PlaybackSession {
             // starts instantly, and only then does autoplay fetch.
             if (radioOn) {
                 refillRadioIfNeeded();
-                if (playCachedFirst()) return;
+                if (playCachedFirst(false)) return;
                 radioOn = false;
                 state = PlaybackState.STOPPED;
                 notifyChanged();
                 return;
             }
-            if (playCachedFirst()) return;
-            if (queue.isAutoplayEnabled() && attemptAutoplay(queue.current())) return;
+            if (playCachedFirst(false)) return;
+            if (queue.isAutoplayEnabled() && attemptAutoplay(queue.current(), false)) return;
             state = PlaybackState.STOPPED;
             notifyChanged();
             return;
@@ -642,7 +697,7 @@ final class PlaybackSession {
     boolean seekTo(long positionMs) {
         MediaTrack track = queue.current();
         if (track == null || positionMs < 0L) return false;
-        long duration = track.durationMs;
+        long duration = durationOf(track);
         if (duration > 0L && positionMs >= duration) {
             positionMs = Math.max(0L, duration - 1_000L);
         }
@@ -713,6 +768,26 @@ final class PlaybackSession {
 
     /** L1K3D contents, for the playlist screen. */
     List<TrackKey> likedKeys() { return library.likedKeys(); }
+
+    /** Whole albums and playlists the user kept, in save order. */
+    List<SavedCollection> savedCollections() { return library.savedCollections(); }
+
+    boolean isCollectionSaved(SavedCollection collection) {
+        return library.isCollectionSaved(collection);
+    }
+
+    /**
+     * Adds or removes a whole-list membership and publishes it once.
+     *
+     * <p>A list like is not the same decision as a track like, but it changes the
+     * same L1K3D surface, so it must go through the session for the same reason:
+     * one notification, every bound row hears it.
+     */
+    boolean setCollectionSaved(SavedCollection collection, boolean saved) {
+        boolean changed = library.setCollectionSaved(collection, saved);
+        if (changed) notifyChanged();
+        return changed;
+    }
 
     /**
      * Downloads, described from what is remembered about each one.
@@ -804,8 +879,17 @@ final class PlaybackSession {
             if (callback != null) callback.complete(null, "Track has no identity");
             return;
         }
-        // Already known — either live, or learned earlier in this process.
+        // Already known — live, learned earlier in this process, or remembered
+        // durably from a previous launch. The last case is what keeps repair from
+        // asking the provider again for every identity the library already holds.
         MediaTrack known = findKnown(key);
+        if (known == null || known.thumbnail.isEmpty()) {
+            MediaTrack remembered = describeRemembered(key);
+            if (remembered != null && !remembered.thumbnail.isEmpty()
+                    && remembered.durationMs > 0L) {
+                known = remembered;
+            }
+        }
         if (known != null && !known.thumbnail.isEmpty()) {
             if (callback != null) callback.complete(known, null);
             return;
@@ -830,6 +914,7 @@ final class PlaybackSession {
                         oldest.remove();
                     }
                 }
+                scheduleMetadataNotify();
             } else {
                 Log.i(TAG, "event=METADATA_UNAVAILABLE id=" + key);
             }
@@ -853,10 +938,19 @@ final class PlaybackSession {
         }
     }
 
-    /** Where learned metadata is written, so the next launch does not ask again. */
+    /**
+     * Where learned metadata is written, so the next launch does not ask again.
+     *
+     * <p>Both stores are offered every answer: a track can be liked <em>and</em>
+     * downloaded, and the early return this used to have meant the sidecar kept
+     * the stale copy of a cover, artist or duration the provider had just
+     * corrected. Each store ignores identities it does not own.
+     */
     private void remember(MediaTrack track) {
+        if (track == null) return;
         TrackKey key = track.key();
-        if (library.learnMetadata(key, track)) return;
+        if (key == null) return;
+        library.learnMetadata(key, track);
         if (downloader != null) downloader.learnMetadata(track);
     }
 
@@ -887,6 +981,52 @@ final class PlaybackSession {
             if (downloaded > 0L) return downloaded;
         }
         return library == null ? -1L : library.durationFor(key);
+    }
+
+    /** The duration to show for a live track, falling back to remembered state. */
+    private long durationOf(MediaTrack track) {
+        if (track == null) return MediaTrack.UNKNOWN_DURATION;
+        if (track.hasDuration()) return track.durationMs;
+        TrackKey key = track.key();
+        return key == null ? MediaTrack.UNKNOWN_DURATION : durationFor(key);
+    }
+
+    /**
+     * Fills a track's missing metadata from what this process or a previous one
+     * remembered.
+     *
+     * <p>Queue entries can be built from a bare identity: a downloaded track, a
+     * recommendation cached from an older list, or a liked row restored after a
+     * restart. The durable stores still know its cover, attribution, duration and
+     * provider URL, and playback needs them for the scrubber, the lock screen and
+     * source resolution. Filling them at the queue boundary keeps every surface
+     * reading the same values without another provider round trip.
+     */
+    private MediaTrack completeTrack(MediaTrack track) {
+        if (track == null) return null;
+        TrackKey key = track.key();
+        if (key == null) return track;
+        return track.withFallbacks(artistFor(key), albumFor(key), durationFor(key),
+                thumbnailFor(key), sourceFor(key));
+    }
+
+    private List<MediaTrack> completeTracks(List<MediaTrack> tracks) {
+        if (tracks == null || tracks.isEmpty()) return tracks;
+        List<MediaTrack> completed = null;
+        for (int index = 0; index < tracks.size(); index++) {
+            MediaTrack track = tracks.get(index);
+            MediaTrack filled = completeTrack(track);
+            if (filled == track) {
+                if (completed != null) completed.add(track);
+                continue;
+            }
+            if (completed == null) {
+                completed = new ArrayList<>(tracks.size());
+                completed.addAll(tracks.subList(0, index));
+            }
+            completed.add(filled);
+        }
+        return completed == null ? tracks : completed;
     }
 
     private String thumbnailFor(TrackKey key) {
@@ -946,7 +1086,7 @@ final class PlaybackSession {
      */
     MediaTrack describeRemembered(TrackKey key) {
         MediaTrack known = findKnown(key);
-        if (known != null) return known;
+        if (known != null) return completeTrack(known);
         if (key == null) return null;
         // providerId must stay the real identity: it is what the download registry
         // and the queue key on. Only the display fields are synthesised.
@@ -974,8 +1114,17 @@ final class PlaybackSession {
      *                that may follow it
      */
     private void startCurrent(String context) {
+        startCurrent(context, false);
+    }
+
+    private void startCurrent(String context, boolean preserveTail) {
         MediaTrack track = queue.current();
         if (track == null) return;
+        MediaTrack completed = completeTrack(track);
+        if (completed != track) {
+            queue.replaceCurrent(completed);
+            track = completed;
+        }
         // Every track change opens a new generation. Callbacks and engine readings
         // that belong to an older one are refused, which is what stops the previous
         // track's position, artwork or error from landing on the new track.
@@ -1024,7 +1173,7 @@ final class PlaybackSession {
                 }
                 traceEvent("PLAYING");
                 notifyChanged();
-            });
+            }, preserveTail);
             // Read the attempt back AFTER play(): it opens a new attempt
             // synchronously, and arming the end-of-track with the previous id
             // would make every genuine end of track look stale and silently stop
@@ -1059,7 +1208,8 @@ final class PlaybackSession {
             // A track that reached its own end was listened to: completion is
             // the strongest positive signal. Duration comes from metadata when
             // known, otherwise from the position the engine reported.
-            long listened = finished.durationMs > 0 ? finished.durationMs : positionMs();
+            long duration = durationOf(finished);
+            long listened = duration > 0L ? duration : positionMs();
             signals.record(finished, ListeningSignals.KIND_COMPLETED, currentContext, listened);
         }
         AutoplayPolicy.Outcome outcome = AutoplayPolicy.afterTrackFinished(
@@ -1068,13 +1218,13 @@ final class PlaybackSession {
         if (outcome.decision == AutoplayPolicy.Decision.PLAY_NEXT) {
             queue.advance();
             if (radioOn) refillRadioIfNeeded();
-            startCurrent("queue");
+            startCurrent("queue", true);
             return;
         }
         if (outcome.decision == AutoplayPolicy.Decision.RECOMMEND) {
             // A candidate was already resolved: play it without a round trip.
             queue.setCurrent(outcome.target);
-            startCurrent("recommendation");
+            startCurrent("recommendation", true);
             return;
         }
         if (outcome.decision == AutoplayPolicy.Decision.STOP) {
@@ -1083,9 +1233,9 @@ final class PlaybackSession {
             // fetch) and only then falls through to autoplay or stops.
             if (radioOn) {
                 refillRadioIfNeeded();
-                if (playCachedFirst()) return;
+                if (playCachedFirst(true)) return;
                 radioOn = false;
-            } else if (playCachedFirst()) {
+            } else if (playCachedFirst(true)) {
                 return;
             }
             state = PlaybackState.STOPPED;
@@ -1095,10 +1245,10 @@ final class PlaybackSession {
         }
 
         // Autoplay: fetch a candidate. Bounded and single-flight.
-        if (!attemptAutoplay(finished)) {
+        if (!attemptAutoplay(finished, true)) {
             // A failed autoplay still gets one instant chance from the shelf
             // before the queue is declared finished.
-            if (!radioOn && playCachedFirst()) return;
+            if (!radioOn && playCachedFirst(true)) return;
             state = PlaybackState.STOPPED;
             endTrace();
             notifyChanged();
@@ -1113,7 +1263,7 @@ final class PlaybackSession {
      *
      * @return {@code true} when the fetch was started.
      */
-    private boolean attemptAutoplay(MediaTrack origin) {
+    private boolean attemptAutoplay(MediaTrack origin, boolean preserveTail) {
         if (origin == null || autoplayInFlight) return false;
         if (!recovery.takeAutoplaySkip()) {
             Log.i(TAG, "event=AUTOPLAY_GAVE_UP reason=skip_budget");
@@ -1134,7 +1284,7 @@ final class PlaybackSession {
             }
             recovery.onAutoplaySucceeded();
             queue.setCurrent(chosen);
-            startCurrent("recommendation");
+            startCurrent("recommendation", preserveTail);
         });
         return true;
     }
@@ -1224,7 +1374,7 @@ final class PlaybackSession {
                 if (!dup) seed.add(candidate);
             }
         }
-        queue.replaceWith(seed, key);
+        queue.replaceWith(completeTracks(seed), key);
         radioOn = true;
         recovery.resetForNextTrack();
         notifyChanged();
@@ -1274,7 +1424,7 @@ final class PlaybackSession {
             // The search may have landed after the user moved on: only a live
             // session may adopt it, and the audio is never restarted by it.
             if (queue.current() == null || !key.equals(queue.current().key())) return;
-            queue.replaceWith(seed, key);
+            queue.replaceWith(completeTracks(seed), key);
             radioOn = true;
             recovery.resetForNextTrack();
             notifyChanged();
@@ -1311,7 +1461,7 @@ final class PlaybackSession {
             radioRefillInFlight = false;
             if (!radioOn) return;
             if (candidates == null || candidates.isEmpty()) return;
-            if (queue.appendAll(candidates) > 0) notifyChanged();
+            if (queue.appendAll(completeTracks(candidates)) > 0) notifyChanged();
         });
     }
 
@@ -1324,7 +1474,7 @@ final class PlaybackSession {
      *
      * @return {@code true} when a track was started
      */
-    private boolean playCachedFirst() {
+    private boolean playCachedFirst(boolean preserveTail) {
         MediaTrack finished = queue.current();
         TrackKey key = finished == null ? null : finished.key();
         java.util.List<MediaTrack> cached = key == null ? null : displayCache.get(key);
@@ -1335,7 +1485,7 @@ final class PlaybackSession {
             synchronized (fallbackPlayed) {
                 if (fallbackPlayed.contains(candidateKey)) continue;
             }
-            queue.setCurrent(candidate);
+            queue.setCurrent(completeTrack(candidate));
             synchronized (fallbackPlayed) {
                 fallbackPlayed.add(candidateKey);
                 while (fallbackPlayed.size() > 50) {
@@ -1345,7 +1495,7 @@ final class PlaybackSession {
                     oldest.remove();
                 }
             }
-            startCurrent("recommendation");
+            startCurrent("recommendation", preserveTail);
             return true;
         }
         return false;
@@ -1457,6 +1607,24 @@ final class PlaybackSession {
     long positionMs() {
         if (queue.current() == null) return 0L;
         return clock.positionMs(controller.positionMs());
+    }
+
+    /**
+     * One notification for a repair pass that learns many tracks.
+     *
+     * <p>{@code repairMetadata} asks the provider once per remembered identity; on a
+     * large library those answers arrive back to back. Notifying on each one made the
+     * UI render the same list dozens of times before the user could see it. Posting a
+     * single follow-up and dropping the rest keeps the update observable without the
+     * burst.
+     */
+    private void scheduleMetadataNotify() {
+        if (metadataNotifyScheduled) return;
+        metadataNotifyScheduled = true;
+        main().post(() -> {
+            metadataNotifyScheduled = false;
+            notifyChanged();
+        });
     }
 
     private void notifyChanged() {

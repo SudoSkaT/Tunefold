@@ -22,6 +22,9 @@ final class TimeFormat {
     /** Value meaning "not known yet". */
     static final long UNKNOWN = -1L;
 
+    /** True when a duration is known; zero and negative values are unknown. */
+    static boolean known(long ms) { return ms > 0L; }
+
     /** Renders {@code ms} as {@code m:ss}, or {@code h:mm:ss} past an hour. */
     static String time(long ms) {
         StringBuilder out = new StringBuilder(8);

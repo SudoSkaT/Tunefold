@@ -70,6 +70,19 @@ public final class MainActivity extends Activity
             advanceDownload(row.track());
         }
     };
+    /** Whole-list tiles: open, shuffle and download all go through the detail fetch. */
+    private final CollectionShelf.Callbacks collectionCallbacks =
+            new CollectionShelf.Callbacks() {
+        @Override public void onOpen(SavedCollection collection) {
+            openSavedCollection(collection, false, false);
+        }
+        @Override public void onShuffle(SavedCollection collection) {
+            openSavedCollection(collection, true, false);
+        }
+        @Override public void onDownload(SavedCollection collection) {
+            openSavedCollection(collection, false, true);
+        }
+    };
     private PlaybackController controller;
     private ProviderRegistry providers;
     private PlaybackSession session;
@@ -137,6 +150,8 @@ public final class MainActivity extends Activity
     private boolean playerOpen;
 
     private int downloadsRenderedRevision = -1;
+    private int likedRenderedRevision = -1;
+    private int queueRenderedRevision = -1;
 
     /** Request code for the runtime POST_NOTIFICATIONS prompt. */
     private static final String STATE_SECTION = "section";
@@ -352,7 +367,7 @@ public final class MainActivity extends Activity
         });
         homeSurface.setAccessory(diagnostics);
         searchSurface = new SearchSurface(this, this);
-        likedSurface = new LibrarySurface(this, this, "L1K3D");
+        likedSurface = new LibrarySurface(this, this, "L1K3D", true);
         downloadsSurface = new LibrarySurface(this, this, "Descargadas");
         settingsSurface = new SettingsSurface(this, this);
         albumDetailSurface = new AlbumDetailSurface(this, this);
@@ -431,19 +446,25 @@ public final class MainActivity extends Activity
             }
 
             @Override public void onCreateRadio() {
-                if (session != null) session.setRadioEnabled(true);
+                startRadioFromCurrentTrack();
             }
 
             @Override public void onCreateArtistRadio() {
-                if (session == null) return;
-                MediaTrack current = session.snapshot().currentTrack;
-                String who = current == null ? ""
-                        : (!current.artist.isEmpty() ? current.artist : current.channel);
-                if (!who.isEmpty()) session.setArtistRadioEnabled(true, who);
+                startRadioFromCurrentArtist();
             }
 
             @Override public void onStopRadio() {
-                if (session != null) session.setRadioEnabled(false);
+                stopRadio();
+            }
+
+            @Override public void onShuffleRadio() {
+                if (session != null && session.shuffleQueueFromCurrent()) refreshLists();
+            }
+
+            @Override public void onDownloadRadio() {
+                if (session == null || downloader == null) return;
+                downloader.startAll(session.snapshot().queue.snapshot());
+                refreshLists();
             }
         });
         nowPlaying.setQueuedTrackChosen(new NowPlayingView.QueuedTrackChosen() {
@@ -508,7 +529,7 @@ public final class MainActivity extends Activity
                 MediaTrack track = session.snapshot().currentTrack;
                 if (track == null) return;
                 DownloadState state = downloader.stateOf(track);
-                if (state.isActive()) downloader.cancel(track);
+                if (state.isActive() || state.isQueued()) downloader.cancel(track);
                 else if (state.isRetryable()) downloader.retry(track);
                 else if (state.isDownloaded()) downloader.remove(track);
                 else downloader.start(track);
@@ -756,6 +777,11 @@ public final class MainActivity extends Activity
             // A pasted URL supersedes any search still in flight: its results
             // must not paint over the player the URL opened.
             searchGuard.invalidate();
+            String playlistId = SearchSurface.playlistIdFromUrl(query);
+            if (playlistId != null) {
+                openPlaylistDetail(playlistId);
+                return;
+            }
             session.playUrl(query);
             return;
         }
@@ -764,6 +790,18 @@ public final class MainActivity extends Activity
         if (intent == SearchSurface.Intent.SEARCH_ALBUMS) {
             if (providers == null) { searchSurface.showError("Provider not initialized"); return; }
             providers.searchAlbums(query, (tracks, error) -> {
+                if (!isCurrentSearch(generation)) return;
+                if (error != null) {
+                    searchSurface.showError(error);
+                    return;
+                }
+                searchSurface.showResults(tracks == null ? new ArrayList<>() : tracks);
+            });
+            return;
+        }
+        if (intent == SearchSurface.Intent.SEARCH_PLAYLISTS) {
+            if (providers == null) { searchSurface.showError("Provider not initialized"); return; }
+            providers.searchPlaylists(query, (tracks, error) -> {
                 if (!isCurrentSearch(generation)) return;
                 if (error != null) {
                     searchSurface.showError(error);
@@ -844,6 +882,12 @@ public final class MainActivity extends Activity
                 }
             }
             grouped.addAll(artists.values());
+        } else if (mode == SearchSurface.Intent.SEARCH_PLAYLISTS) {
+            for (SavedCollection collection : session.savedCollections()) {
+                grouped.add(collection.asTrack());
+            }
+            searchSurface.showResults(grouped, "Listas guardadas");
+            return;
         } else {
             grouped.addAll(downloaded);
         }
@@ -999,6 +1043,11 @@ public final class MainActivity extends Activity
             openAlbumDetail(track);
             return;
         }
+        if ("Playlist".equals(track.provider) && track.providerId != null && !track.providerId.isEmpty()) {
+            SavedCollection collection = SavedCollection.fromTrack(track, trackCountOf(track));
+            if (collection != null) openSavedCollection(collection, false, false);
+            return;
+        }
         if ("DownloadedAlbum".equals(track.provider)) {
             openDownloadedAlbumDetail(track);
             return;
@@ -1035,6 +1084,108 @@ public final class MainActivity extends Activity
             if (destroyed) return;
             albumDetailSurface.setTracks(tracks, error);
         });
+    }
+
+    /**
+     * Opens a saved list (or a link) in the album detail surface.
+     *
+     * <p>One surface for both is deliberate: an album and a playlist are the same
+     * shape to the user — cover, title, owner, songs, shuffle — and keeping them
+     * apart would mean fixing the same control twice. The metadata shown first may be
+     * the search result's; the provider answer replaces it as soon as it arrives.
+     *
+     * @param shuffle  start playing shuffled once the entries arrive
+     * @param download queue every entry for download once they arrive
+     */
+    void openSavedCollection(SavedCollection collection, boolean shuffle, boolean download) {
+        if (collection == null || collection.id.isEmpty()) return;
+        if (section != Section.ALBUM_DETAIL) returnFromDetail = section;
+        showSection(Section.ALBUM_DETAIL, false);
+        albumDetailSurface.openCollection(collection);
+        if (providers == null) {
+            albumDetailSurface.setTracks(null, "Provider not initialized");
+            return;
+        }
+        if (collection.isPlaylist()) {
+            fetchPlaylist(collection, shuffle, download);
+        } else {
+            providers.albumTracks(collection.id, (tracks, error) -> {
+                if (destroyed) return;
+                finishCollectionLoad(collection, tracks, error, shuffle, download);
+            });
+        }
+    }
+
+    /** A playlist id from a link, without metadata in hand yet. */
+    private void openPlaylistDetail(String playlistId) {
+        if (playlistId == null || playlistId.trim().isEmpty()) return;
+        SavedCollection provisional = new SavedCollection(SavedCollection.Kind.PLAYLIST,
+                playlistId.trim(), "Cargando lista…", "", "", -1);
+        openSavedCollection(provisional, false, false);
+    }
+
+    private void fetchPlaylist(SavedCollection collection, boolean shuffle, boolean download) {
+        providers.playlist(collection.id, (root, error) -> {
+            if (destroyed) return;
+            if (error != null || root == null) {
+                albumDetailSurface.setTracks(null, error == null ? "Playlist unavailable" : error);
+                return;
+            }
+            java.util.List<MediaTrack> tracks = uniqueTracks(root.optJSONArray("tracks"));
+            String title = root.optString("title", collection.title);
+            if (title == null || title.trim().isEmpty()) title = collection.title;
+            String owner = root.optString("owner", collection.owner);
+            String cover = collection.thumbnail;
+            JSONObject image = root.optJSONObject("thumbnail");
+            if (image != null) {
+                String candidate = image.optString("url", "");
+                if (!candidate.isEmpty()) cover = candidate;
+            }
+            SavedCollection full = new SavedCollection(SavedCollection.Kind.PLAYLIST,
+                    collection.id, title, owner, cover, tracks.size());
+            albumDetailSurface.openCollection(full);
+            finishCollectionLoad(full, tracks, null, shuffle, download);
+            // A saved list that just taught us its real title or cover keeps them.
+            if (isCollectionSaved(full)) setCollectionSaved(full, true);
+        });
+    }
+
+    private void finishCollectionLoad(SavedCollection collection, java.util.List<MediaTrack> tracks,
+            String error, boolean shuffle, boolean download) {
+        albumDetailSurface.setTracks(tracks, error);
+        if (error != null || tracks == null || tracks.isEmpty()) return;
+        if (download && downloader != null) {
+            downloader.startAll(tracks);
+            refreshLists();
+        }
+        if (shuffle && session != null) {
+            java.util.List<MediaTrack> ordered = new ArrayList<>(tracks);
+            java.util.Collections.shuffle(ordered);
+            session.playList(ordered, ordered.get(0));
+        }
+    }
+
+    /** Remote lists may repeat a video or list one whose metadata is gone. */
+    private static java.util.List<MediaTrack> uniqueTracks(JSONArray entries) {
+        java.util.LinkedHashMap<String, MediaTrack> unique = new java.util.LinkedHashMap<>();
+        if (entries != null) for (int i = 0; i < entries.length(); i++) {
+            JSONObject object = entries.optJSONObject(i);
+            if (object == null) continue;
+            MediaTrack track = MediaTrack.fromJson(object);
+            if (track.key() == null) continue;
+            unique.putIfAbsent(track.key().toString(), track);
+        }
+        return new java.util.ArrayList<>(unique.values());
+    }
+
+    /** The entry count a search row carried, when it carried one. */
+    private static int trackCountOf(MediaTrack track) {
+        if (track == null || track.rawJson == null || track.rawJson.isEmpty()) return -1;
+        try {
+            return new JSONObject(track.rawJson).optInt("track_count", -1);
+        } catch (Exception ignored) {
+            return -1;
+        }
     }
 
     private void openDownloadedAlbumDetail(MediaTrack album) {
@@ -1155,8 +1306,46 @@ public final class MainActivity extends Activity
         session.playList(tracks, tracks.get(0));
     }
 
+    /** Starts a shuffled queue from any whole list the user is looking at. */
+    void shuffleTracks(java.util.List<MediaTrack> tracks) {
+        if (session == null || tracks == null || tracks.isEmpty()) return;
+        java.util.List<MediaTrack> ordered = new ArrayList<>(tracks);
+        java.util.Collections.shuffle(ordered);
+        session.playList(ordered, ordered.get(0));
+    }
+
+    void startRadioFromCurrentTrack() {
+        if (session != null) session.setRadioEnabled(true);
+    }
+
+    void startRadioFromCurrentArtist() {
+        if (session == null) return;
+        MediaTrack current = session.snapshot().currentTrack;
+        String who = current == null ? ""
+                : (!current.artist.isEmpty() ? current.artist : current.channel);
+        if (!who.isEmpty()) session.setArtistRadioEnabled(true, who);
+    }
+
+    void stopRadio() {
+        if (session != null) session.setRadioEnabled(false);
+    }
+
+    /** A saved-list row's cover takes the same decode path as an album header. */
+    void loadCollectionArtwork(SavedCollection collection, ArtworkView view) {
+        if (collection == null) return;
+        loadAlbumArtwork(collection.asTrack(), view);
+    }
+
     private void toggleLike(MediaTrack track) {
         if (track == null) return;
+        // A whole-list row says "keep this album/playlist", not "keep this song".
+        // Same surface, different membership table.
+        SavedCollection collection = SavedCollection.fromTrack(track, trackCountOf(track));
+        if (collection != null) {
+            boolean saved = isCollectionSaved(collection);
+            setCollectionSaved(collection, !saved);
+            return;
+        }
         // Through the session, not the library: a like from a row changes the
         // same track the player is showing, and every surface (notification
         // included) must be notified once.
@@ -1169,6 +1358,25 @@ public final class MainActivity extends Activity
         else refreshLists();
     }
 
+    /** Keeps or forgets a whole album/playlist and republishes L1K3D once. */
+    void setCollectionSaved(SavedCollection collection, boolean saved) {
+        if (session == null || collection == null) return;
+        if (session.setCollectionSaved(collection, saved) && section == Section.LIKED) {
+            renderLiked();
+        }
+    }
+
+    boolean isCollectionSaved(SavedCollection collection) {
+        return session != null && session.isCollectionSaved(collection);
+    }
+
+    /** Queues every entry of a list, with the downloader's own dedup rules. */
+    void downloadTracks(java.util.List<MediaTrack> tracks) {
+        if (downloader == null || tracks == null || tracks.isEmpty()) return;
+        downloader.startAll(tracks);
+        refreshLists();
+    }
+
     /**
      * Advances a row's download by one step.
      *
@@ -1178,8 +1386,15 @@ public final class MainActivity extends Activity
      */
     private void advanceDownload(MediaTrack track) {
         if (downloader == null || track == null) return;
+        SavedCollection collection = SavedCollection.fromTrack(track, trackCountOf(track));
+        if (collection != null) {
+            // A list's rows carry no single file: the honest response is to open it
+            // and queue every entry, where the user can see what is being saved.
+            openSavedCollection(collection, false, true);
+            return;
+        }
         DownloadState state = downloader.stateOf(track);
-        if (state.isActive()) downloader.cancel(track);
+        if (state.isActive() || state.isQueued()) downloader.cancel(track);
         else if (state.isRetryable()) downloader.retry(track);
         else if (state.isDownloaded()) downloader.remove(track);
         else downloader.start(track);
@@ -1209,6 +1424,8 @@ public final class MainActivity extends Activity
     @Override public ScrollHost scrollHost() { return scroller; }
 
     @Override public boolean isLiked(MediaTrack track) {
+        SavedCollection collection = SavedCollection.fromTrack(track, trackCountOf(track));
+        if (collection != null) return isCollectionSaved(collection);
         return library != null && library.isLiked(track);
     }
 
@@ -1217,6 +1434,11 @@ public final class MainActivity extends Activity
         // Memory only: one call per visible row per bind, on the main thread
         // during scroll. The probing read would stat the disk per row.
         return downloader.stateOfCached(track);
+    }
+
+    /** Batch progress for the whole downloader, or {@code null} before it exists. */
+    TrackDownloader.BatchProgress downloadProgress() {
+        return downloader == null ? null : downloader.batchProgress();
     }
 
     /**
@@ -1235,6 +1457,7 @@ public final class MainActivity extends Activity
         menu.getMenu().add(0, MENU_LIKE, 0, liked ? "Quitar de L1K3D" : "Añadir a L1K3D");
         DownloadState.Phase phase = row.downloadPhase();
         switch (phase) {
+            case QUEUED:
             case RESOLVING_SOURCE:
             case DOWNLOADING:
                 menu.getMenu().add(0, MENU_DOWNLOAD, 1, "Cancelar descarga");
@@ -1298,6 +1521,7 @@ public final class MainActivity extends Activity
 
     /** L1K3D: membership only. Downloads are a separate, derived playlist. */
     private void renderLiked() {
+        likedRenderedRevision = session.libraryRevision();
         List<TrackKey> keys = session.likedKeys();
         List<MediaTrack> tracks = new ArrayList<>(Math.min(keys.size(), 64));
         int limit = LibrarySurface.limit(keys.size());
@@ -1310,6 +1534,8 @@ public final class MainActivity extends Activity
         }
         likedSurface.submit(tracks, false,
                 keys.isEmpty() ? "Nothing here yet. Use Like on any track." : null, null);
+        likedSurface.submitCollections(session.savedCollections(), collectionCallbacks,
+                this::loadCollectionArtwork);
     }
 
     /**
@@ -1324,12 +1550,16 @@ public final class MainActivity extends Activity
         // Reading identities here and describing them as plain likes — which is what
         // this used to do for downloads — threw the cover away, so every row of the
         // list the user saved their music into rendered as a grey square.
-        List<MediaTrack> stored = session.downloadedTracks();
-        int limit = LibrarySurface.limit(stored.size());
+        List<TrackKey> keys = session.downloadedKeys();
+        int limit = LibrarySurface.limit(keys.size());
         List<MediaTrack> tracks = new ArrayList<>(Math.min(limit, 64));
-        for (int index = 0; index < limit; index++) tracks.add(stored.get(index));
+        for (int index = 0; index < limit; index++) {
+            TrackKey key = keys.get(index);
+            MediaTrack track = session.describeRemembered(key);
+            tracks.add(track != null ? track : placeholderFor(key));
+        }
         downloadsSurface.submit(tracks, false,
-                stored.isEmpty() ? "No downloads yet. Use Download on any track." : null, null);
+                keys.isEmpty() ? "No downloads yet. Use Download on any track." : null, null);
     }
 
     private MediaTrack placeholderFor(TrackKey key) {
@@ -1519,7 +1749,9 @@ public final class MainActivity extends Activity
         } else {
             refreshLists();
         }
-        if (section == Section.LIKED) renderLiked();
+        if (section == Section.LIKED && session.libraryRevision() != likedRenderedRevision) {
+            renderLiked();
+        }
         if (section == Section.HOME) homeSurface.onSessionChanged();
     }
 
@@ -1542,9 +1774,12 @@ public final class MainActivity extends Activity
             nowPlaying.applyLibraryState(snapshot);
             nowPlaying.applyDownloadState(snapshot);
             nowPlaying.applyError(snapshot);
-            nowPlaying.setUpNextFrom(snapshot.queue, snapshot.currentKey);
+            if (snapshot.queue.revision() != queueRenderedRevision) {
+                queueRenderedRevision = snapshot.queue.revision();
+                nowPlaying.setUpNextFrom(snapshot.queue, snapshot.currentKey);
+                loadQueueArtwork();
+            }
             nowPlaying.applyRadio(session.radioOn(), session.radioLabel());
-            loadQueueArtwork();
             requestLyrics(snapshot);
             requestRecommendations(snapshot);
         }
@@ -1761,49 +1996,10 @@ public final class MainActivity extends Activity
                     .setPositiveButton("OK", null).show();
             return;
         }
-        providers.playlist(id, (root, error) -> {
-            if (error != null || root == null) {
-                new AlertDialog.Builder(this).setTitle("No se pudo cargar")
-                        .setMessage(error == null ? "Error desconocido" : error)
-                        .setPositiveButton("OK", null).show();
-                return;
-            }
-            String title = root.optString("title", "Playlist");
-            if (title.isEmpty()) title = "Playlist";
-            JSONArray tracks = root.optJSONArray("tracks");
-            int count = tracks == null ? 0 : tracks.length();
-            // One identity, one row. A remote playlist can repeat a video and
-            // can list an item whose metadata the provider no longer returns;
-            // neither should become a duplicate row or a crash on Play.
-            java.util.LinkedHashMap<String, MediaTrack> unique = new java.util.LinkedHashMap<>();
-            int unavailable = 0;
-            if (tracks != null) for (int i = 0; i < tracks.length(); i++) {
-                JSONObject o = tracks.optJSONObject(i);
-                if (o == null) { unavailable++; continue; }
-                MediaTrack track = MediaTrack.fromJson(o);
-                if (track.key() == null) { unavailable++; continue; }
-                unique.putIfAbsent(track.key().toString(), track);
-            }
-            int duplicates = Math.max(0, count - unavailable - unique.size());
-            String owner = root.optString("owner", "");
-            AlertDialog.Builder b = new AlertDialog.Builder(this);
-            b.setTitle(title);
-            StringBuilder msg = new StringBuilder();
-            if (!owner.isEmpty()) msg.append(owner).append("\n");
-            msg.append(unique.size()).append(" pistas");
-            if (duplicates > 0) msg.append(" · ").append(duplicates).append(" duplicadas");
-            if (unavailable > 0) msg.append(" · ").append(unavailable).append(" no disponibles");
-            b.setMessage(msg.toString());
-            final java.util.List<MediaTrack> playable =
-                    new java.util.ArrayList<>(unique.values());
-            b.setPositiveButton("Reproducir todo", (d, w) -> {
-                if (!playable.isEmpty() && session != null) {
-                    session.playList(playable, playable.get(0));
-                }
-            });
-            b.setNegativeButton("Cerrar", null);
-            b.show();
-        });
+        // The list opens as a destination, not as a dialog: it can be played,
+        // shuffled, saved and downloaded from there, and a preview could do none
+        // of those without becoming a second copy of the detail surface.
+        openPlaylistDetail(id);
     }
 
     /** Extrae una URL compartida (ACTION_SEND/ACTION_VIEW) sin bloquear la UI. */

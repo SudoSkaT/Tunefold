@@ -160,6 +160,59 @@ public class PlaybackQueueTest {
         assertEquals("a", TrackKey.of(queue.current()).providerTrackId());
     }
 
+    @Test public void replaceCurrentInstallsEnrichedMetadataWithoutMovingTheCursor() {
+        PlaybackQueue queue = new PlaybackQueue();
+        queue.playNow(TestTracks.of("YouTube", "a", "Old", -1L));
+        queue.append(TestTracks.of("YouTube", "b"));
+        MediaTrack enriched = TestTracks.of("YouTube", "a", "Old", 213_000L)
+                .withFallbacks("Artist", "Album", 213_000L, "https://img.example/a.jpg", "");
+
+        assertTrue(queue.replaceCurrent(enriched));
+        assertEquals(2, queue.size());
+        assertEquals("a", TrackKey.of(queue.current()).providerTrackId());
+        assertEquals(213_000L, queue.current().durationMs);
+        assertEquals("https://img.example/a.jpg", queue.current().thumbnail);
+        assertEquals("b", TrackKey.of(queue.peekNext()).providerTrackId());
+    }
+
+    @Test public void replaceCurrentRefusesAChangedIdentity() {
+        PlaybackQueue queue = new PlaybackQueue();
+        queue.playNow(TestTracks.of("YouTube", "a"));
+        assertFalse(queue.replaceCurrent(TestTracks.of("YouTube", "other")));
+        assertEquals("a", TrackKey.of(queue.current()).providerTrackId());
+    }
+
+    @Test public void revisionMovesOnlyWhenTheShownQueueOrCursorChanges() {
+        PlaybackQueue queue = new PlaybackQueue();
+        int empty = queue.revision();
+
+        queue.append(TestTracks.of("YouTube", "a"));
+        int afterAppend = queue.revision();
+        assertTrue("a queued entry is visible", afterAppend > empty);
+        assertEquals("a refused duplicate changes nothing", -1,
+                queue.append(TestTracks.of("YouTube", "a")));
+        assertEquals(afterAppend, queue.revision());
+
+        queue.append(TestTracks.of("YouTube", "b"));
+        int afterB = queue.revision();
+        assertTrue(afterB > afterAppend);
+
+        queue.playNow(TestTracks.of("YouTube", "a"));
+        int atA = queue.revision();
+        assertTrue("moving the cursor changes what follows", atA > afterB);
+        queue.playNow(TestTracks.of("YouTube", "a"));
+        assertEquals("choosing the same current entry is silent", atA, queue.revision());
+
+        queue.replaceCurrent(TestTracks.of("YouTube", "a", "Completed", 120_000L));
+        int afterMetadata = queue.revision();
+        assertTrue("enriched metadata is visible", afterMetadata > atA);
+
+        queue.setAutoplayEnabled(false);
+        queue.setRepeatMode(PlaybackQueue.RepeatMode.ALL);
+        assertEquals("playback preferences are not the shown queue",
+                afterMetadata, queue.revision());
+    }
+
     @Test public void autoplayToggleIsObservable() {
         PlaybackQueue queue = new PlaybackQueue();
         assertTrue(queue.isAutoplayEnabled());

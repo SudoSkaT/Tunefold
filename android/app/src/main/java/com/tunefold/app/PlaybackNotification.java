@@ -74,6 +74,8 @@ final class PlaybackNotification {
     private volatile String cachedArtworkPath = "";
     private volatile boolean artworkPending;
     private final NotificationManager notifications;
+    private final android.os.Handler mainHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
 
     PlaybackNotification(ForegroundPlaybackService service) {
         this.service = service;
@@ -116,6 +118,28 @@ final class PlaybackNotification {
 
     /** Publishes the current track and state to the system. */
     void publish(PlaybackSession.Snapshot snapshot, String diagnostics) {
+        // The key describes everything the notification draws, so checking it
+        // first skips the metadata, action and bitmap builders entirely for the
+        // download-progress notifications that arrive several times a second.
+        String key = contentKey(snapshot);
+        long position = snapshot.currentTrack == null ? 0 : Math.max(0L, snapshot.positionMs);
+        if (key.equals(lastContentKey)) {
+            // Content did not change, but a seek or a late engine tick still has
+            // to move the lock-screen playhead. The poll already does this while
+            // playing; this keeps paused seeks honest too.
+            if (position != lastPublishedPosition) refreshPosition(snapshot);
+            return;
+        }
+        lastContentKey = key;
+        lastPublishedPosition = position;
+        lastPublishedSnapshot = snapshot;
+
+        applySessionState(snapshot, position);
+        if (notifications != null) notifications.notify(NOTIFICATION_ID, build(snapshot, diagnostics));
+    }
+
+    /** The system-facing half of publish: metadata, transport state and liveness. */
+    private void applySessionState(PlaybackSession.Snapshot snapshot, long position) {
         MediaMetadata metadata = new MediaMetadata.Builder()
                 .putString(MediaMetadata.METADATA_KEY_TITLE,
                         snapshot.currentTrack == null ? "Tunefold" : snapshot.currentTrack.title)
@@ -128,20 +152,8 @@ final class PlaybackNotification {
                                 ? 0L : snapshot.currentTrack.durationMs)
                 .build();
         session.setMetadata(metadata);
-
-        long position = snapshot.currentTrack == null ? 0 : Math.max(0L, snapshot.positionMs);
         session.setPlaybackState(playbackState(snapshot, position));
         session.setActive(ForegroundState.wantsForeground(snapshot.state));
-
-        // Content (title, actions, icons) only re-notifies when something the
-        // user can see changed. The poll used to rebuild and re-notify twice a
-        // second for a position that the notification never even shows; the
-        // lock screen reads the MediaSession state above, which is updated
-        // every time for free.
-        String key = contentKey(snapshot);
-        if (key.equals(lastContentKey)) return;
-        lastContentKey = key;
-        if (notifications != null) notifications.notify(NOTIFICATION_ID, build(snapshot, diagnostics));
     }
 
     /**
@@ -154,6 +166,7 @@ final class PlaybackNotification {
      */
     void refreshPosition(PlaybackSession.Snapshot snapshot) {
         long position = Math.max(0L, snapshot.positionMs);
+        lastPublishedPosition = position;
         session.setPlaybackState(playbackState(snapshot, position));
         session.setActive(ForegroundState.wantsForeground(snapshot.state));
     }
@@ -204,14 +217,24 @@ final class PlaybackNotification {
     static String contentKey(PlaybackSession.Snapshot snapshot) {
         DownloadState.Phase downloadPhase = snapshot.download == null
                 ? DownloadState.Phase.IDLE : snapshot.download.phase;
+        MediaTrack track = snapshot.currentTrack;
         return (snapshot.currentKey == null ? "-" : snapshot.currentKey.toString())
                 + "|" + snapshot.state
                 + "|liked=" + snapshot.liked
-                + "|dl=" + downloadPhase;
+                + "|dl=" + downloadPhase
+                // Metadata can be completed after the identity is already playing
+                // (duration, cover, a repaired artist); without these fields the
+                // early return would keep the system copy frozen at the first answer.
+                + "|title=" + (track == null ? "" : track.title)
+                + "|artist=" + (track == null ? "" : attribution(track))
+                + "|duration=" + (track == null ? -1L : track.durationMs)
+                + "|artwork=" + (track == null ? "" : track.artworkCachePath);
     }
 
     /** Last content actually notified; reset when the notification goes away. */
     private String lastContentKey = "";
+    private long lastPublishedPosition = -1L;
+    private PlaybackSession.Snapshot lastPublishedSnapshot;
 
     private static String attribution(MediaTrack track) {
         return track.artist.isEmpty() ? track.channel : track.artist;
@@ -321,6 +344,21 @@ final class PlaybackNotification {
         return builder.build();
     }
 
+    /** The session's current snapshot, or the last published one if it is gone. */
+    private PlaybackSession.Snapshot latestSnapshot() {
+        if (service.session() != null) {
+            PlaybackSession.Snapshot current = service.session().snapshot();
+            if (current != null) return current;
+        }
+        return lastPublishedSnapshot;
+    }
+
+    /** Cover path the snapshot points at, or "" when there is none. */
+    private static String artworkPathOf(PlaybackSession.Snapshot snapshot) {
+        return snapshot == null || snapshot.currentTrack == null
+                ? "" : snapshot.currentTrack.artworkCachePath;
+    }
+
     /** Track identity the snapshot was built for, or "" when there is none. */
     private static String trackKeyOf(PlaybackSession.Snapshot snapshot) {
         return snapshot.currentKey == null ? "" : snapshot.currentKey.toString();
@@ -353,7 +391,8 @@ final class PlaybackNotification {
      * done when stored, plain download otherwise.
      */
     static Icon downloadIconFor(DownloadState.Phase phase) {
-        if (phase == DownloadState.Phase.RESOLVING_SOURCE
+        if (phase == DownloadState.Phase.QUEUED
+                || phase == DownloadState.Phase.RESOLVING_SOURCE
                 || phase == DownloadState.Phase.DOWNLOADING) return Icon.CLOSE;
         if (phase == DownloadState.Phase.FAILED
                 || phase == DownloadState.Phase.CANCELLED) return Icon.RETRY;
@@ -364,7 +403,8 @@ final class PlaybackNotification {
 
     /** Download action title for a phase, mirroring the in-app control. */
     static String downloadTitleFor(DownloadState.Phase phase) {
-        if (phase == DownloadState.Phase.RESOLVING_SOURCE
+        if (phase == DownloadState.Phase.QUEUED
+                || phase == DownloadState.Phase.RESOLVING_SOURCE
                 || phase == DownloadState.Phase.DOWNLOADING) return "Cancel download";
         if (phase == DownloadState.Phase.FAILED
                 || phase == DownloadState.Phase.CANCELLED) return "Retry download";
@@ -502,10 +542,27 @@ final class PlaybackNotification {
                     decoded = null;
                 }
                 final Bitmap result = decoded;
-                new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+                mainHandler.post(() -> {
                     artworkPending = false;
+                    // Read the live snapshot, not the one that started the
+                    // decode: its position is stale and would move the lock
+                    // screen playhead backwards.
+                    PlaybackSession.Snapshot latest = latestSnapshot();
+                    String current = artworkPathOf(latest);
+                    if (!path.equals(current)) {
+                        // The pending decode belonged to the previous track. Let
+                        // the current track schedule its own decode now that the
+                        // worker is free.
+                        lastContentKey = "";
+                        if (latest != null) publish(latest, null);
+                        return;
+                    }
                     cachedArtworkPath = path;
                     cachedArtwork = result;
+                    // The notification was built while the bitmap was still
+                    // decoding; rebuild it now that the cover is available.
+                    lastContentKey = "";
+                    if (latest != null) publish(latest, null);
                 });
             });
         }
@@ -568,8 +625,15 @@ final class PlaybackNotification {
             service.startForeground(NOTIFICATION_ID, notification);
         }
         // Only after the system accepted it: if the call is refused, publish()
-        // must still be able to post the notification normally.
+        // must still be able to post the notification normally. The session
+        // state is applied here too, because publish() now skips all of it when
+        // the content key matches the notification startForeground just posted.
+        long position = snapshot.currentTrack == null
+                ? 0 : Math.max(0L, snapshot.positionMs);
+        applySessionState(snapshot, position);
         lastContentKey = contentKey(snapshot);
+        lastPublishedPosition = position;
+        lastPublishedSnapshot = snapshot;
     }
 
     void stopForeground() {

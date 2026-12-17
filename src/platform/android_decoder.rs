@@ -917,8 +917,14 @@ impl AndroidDecoder {
         stereo.clear();
         stereo.reserve(source_frames.saturating_mul(2));
         for frame in samples.chunks_exact(channels) {
-            let left = frame[0];
-            let right = if channels == 1 { left } else { frame[1] };
+            let (left, right) = if channels == 1 {
+                (frame[0], frame[0])
+            } else if channels == 2 {
+                (frame[0], frame[1])
+            } else {
+                let mono = frame.iter().sum::<f32>() / channels as f32;
+                (mono, mono)
+            };
             stereo.extend_from_slice(&[left, right]);
         }
         resampled.clear();

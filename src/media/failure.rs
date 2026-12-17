@@ -70,6 +70,25 @@ impl FailureCategory {
         }
     }
 
+    /// `true` si este fallo dice algo sobre la salud del PROVEEDOR y debe
+    /// alimentar su circuit breaker.
+    ///
+    /// <p>Un track sin audio (Unsupported), una respuesta con formato raro
+    /// (InvalidResponse) o un stream capado (StreamRestricted) no significan
+    /// que el proveedor esté caído: contarlos abría el circuito tras tres
+    /// canciones no disponibles y bloqueaba todo lo demás durante el cooldown.
+    pub fn trips_circuit(self) -> bool {
+        matches!(
+            self,
+            FailureCategory::NetworkFailure
+                | FailureCategory::Timeout
+                | FailureCategory::AuthenticationRequired
+                | FailureCategory::ProviderUnavailable
+                | FailureCategory::RateLimited
+                | FailureCategory::Unknown
+        )
+    }
+
     /// `true` si este fallo invalida una resolución guardada (la URI cacheada
     /// quedó inutilizable o sospechosa).
     pub fn invalidates_cache(self) -> bool {
@@ -146,6 +165,29 @@ mod tests {
     #[test]
     fn restricted_stream_invalidates_the_cached_resolution() {
         assert!(C::StreamRestricted.invalidates_cache());
+    }
+
+    #[test]
+    fn only_provider_health_failures_trip_the_circuit() {
+        for category in [
+            C::NetworkFailure,
+            C::Timeout,
+            C::AuthenticationRequired,
+            C::ProviderUnavailable,
+            C::RateLimited,
+            C::Unknown,
+        ] {
+            assert!(category.trips_circuit(), "{category:?}");
+        }
+        for category in [
+            C::Unsupported,
+            C::InvalidResponse,
+            C::StreamExpired,
+            C::PlaybackFailure,
+            C::StreamRestricted,
+        ] {
+            assert!(!category.trips_circuit(), "{category:?}");
+        }
     }
 
     #[test]

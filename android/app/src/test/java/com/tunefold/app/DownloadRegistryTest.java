@@ -47,6 +47,23 @@ public class DownloadRegistryTest {
                 registry.canStart(key("a")));
     }
 
+    @Test public void queuedWorkIsVisibleAndBlocksAFreshStart() {
+        TrackKey key = key("a");
+        registry.enqueue(key);
+        DownloadState state = registry.stateOf(key);
+        assertEquals(DownloadState.Phase.QUEUED, state.phase);
+        assertTrue("a queued row must be able to cancel", state.isQueued());
+        assertFalse("queued is not resolving or transferring", state.isActive());
+        assertFalse("queued work must not start twice", registry.canStart(key));
+        assertTrue("a queued batch pins the playback service", registry.hasActiveWork());
+        assertEquals("Queued", state.label());
+
+        registry.beginResolving(key);
+        assertEquals(DownloadState.Phase.RESOLVING_SOURCE, registry.stateOf(key).phase);
+        registry.cancel(key);
+        assertEquals(DownloadState.Phase.CANCELLED, registry.stateOf(key).phase);
+    }
+
     @Test public void secondRequestWhileDownloadingIsRefused() {
         TrackKey key = key("a");
         assertTrue(registry.canStart(key));
@@ -161,6 +178,8 @@ public class DownloadRegistryTest {
 
     @Test public void labelsDescribeEachPhase() {
         assertEquals("Download", DownloadState.idle(key("a")).label());
+        assertEquals("Queued",
+                new DownloadState(key("a"), DownloadState.Phase.QUEUED, 0, -1, -1, "").label());
         assertEquals("Resolving source",
                 new DownloadState(key("a"), DownloadState.Phase.RESOLVING_SOURCE, 0, -1, -1, "").label());
         assertEquals("Downloading",
@@ -361,6 +380,35 @@ public class DownloadRegistryTest {
             entries.add(new LocalMediaStore.Entry(key, 42, null, null));
         }
         return entries;
+    }
+
+    // ---------------------------------------------- remembered durations
+
+    @Test public void aSeededDurationIsReadableFromMemory() {
+        registry.seedStored(java.util.Collections.singletonList(
+                new LocalMediaStore.Entry(key("dl"), 42, null, "Nice Title",
+                        "https://img.example/dl.jpg", "Artist", "Album", 213_000L)));
+        assertEquals(213_000L, registry.durationOf(key("dl")));
+        assertEquals("Artist", registry.artistOf(key("dl")));
+        assertEquals("Album", registry.albumOf(key("dl")));
+    }
+
+    @Test public void unknownDurationIsTheSharedNegativeSentinel() {
+        registry.seedStored(java.util.Collections.singletonList(
+                new LocalMediaStore.Entry(key("dl"), 42, null, "Nice Title")));
+        assertEquals(-1L, registry.durationOf(key("dl")));
+        assertEquals(-1L, registry.durationOf(key("never-seen")));
+        assertEquals(-1L, registry.durationOf(null));
+    }
+
+    @Test public void aCommittedDurationSurvivesAndZeroDoesNotEraseIt() {
+        TrackKey key = key("dl");
+        registry.complete(key, 4096, "Nice Title");
+        assertTrue(registry.rememberDuration(key, 213_000L));
+        assertEquals(213_000L, registry.durationOf(key));
+        assertFalse(registry.rememberDuration(key, 0L));
+        assertFalse(registry.rememberDuration(key, -1L));
+        assertEquals(213_000L, registry.durationOf(key));
     }
 
     @Test public void anAttemptInProgressCountsAsActive() {

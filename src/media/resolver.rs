@@ -55,8 +55,17 @@ pub struct ResolverConfig {
 impl Default for ResolverConfig {
     fn default() -> Self {
         Self {
-            policy: FailurePolicy::default(),
-            attempt_timeout: Duration::from_secs(20),
+            // One provider attempt is enough for the common case. The provider
+            // already retries internally on transient failures; retrying the
+            // whole plan here doubled a 20s hang into the 41s "network" failure
+            // users saw. A shorter deadline keeps a bad source from freezing
+            // playback while still leaving room for a slow mobile network.
+            policy: FailurePolicy {
+                retries_per_provider: 0,
+                max_total_attempts: 2,
+                ..FailurePolicy::default()
+            },
+            attempt_timeout: Duration::from_secs(12),
         }
     }
 }
@@ -300,7 +309,9 @@ impl StreamResolver {
                                 resolution.provider,
                                 validation.to_string(),
                             );
-                            self.registry.record_failure(candidate.id);
+                            if err.category.trips_circuit() {
+                                self.registry.record_failure(candidate.id);
+                            }
                             if root.is_none() {
                                 root = Some(err.clone());
                             }
@@ -323,7 +334,9 @@ impl StreamResolver {
                         return Ok(resolution);
                     }
                     Err(err) => {
-                        self.registry.record_failure(candidate.id);
+                        if err.category.trips_circuit() {
+                            self.registry.record_failure(candidate.id);
+                        }
                         if root.is_none() {
                             root = Some(err.clone());
                         }

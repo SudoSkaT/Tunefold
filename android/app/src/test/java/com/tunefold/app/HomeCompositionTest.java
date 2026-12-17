@@ -62,6 +62,38 @@ public class HomeCompositionTest {
                 HomeSurface.preview(tracks("a"), -1).isEmpty());
     }
 
+    @Test public void previewStartKeepsOnlyTheTailCost() {
+        assertEquals(2, HomeSurface.previewStart(5, 3));
+        assertEquals(0, HomeSurface.previewStart(3, 6));
+        assertEquals(3, HomeSurface.previewStart(3, 0));
+        assertEquals(0, HomeSurface.previewStart(-1, 6));
+    }
+
+    @Test public void queueSignatureTracksVisibleOrderNotOnlySize() {
+        PlaybackQueue first = queue("a", "b", "c");
+        PlaybackQueue reordered = queue("a", "c", "b");
+        assertEquals(HomeSurface.queueSignature(first, 0, 12),
+                HomeSurface.queueSignature(queue("a", "b", "c"), 0, 12));
+        assertFalse(HomeSurface.queueSignature(first, 0, 12)
+                .equals(HomeSurface.queueSignature(reordered, 0, 12)));
+        assertFalse(HomeSurface.queueSignature(first, 1, 12)
+                .equals(HomeSurface.queueSignature(first, 0, 12)));
+        PlaybackQueue learned = new PlaybackQueue();
+        learned.replaceWith(java.util.Collections.singletonList(
+                TestTracks.of("YouTube", "a", "Learned title", 9_000L)), null);
+        assertFalse("learned metadata is a visible rail change",
+                HomeSurface.queueSignature(first, 0, 12)
+                        .equals(HomeSurface.queueSignature(learned, 0, 12)));
+        assertEquals("", HomeSurface.queueSignature(null, 0, 12));
+        assertEquals("", HomeSurface.queueSignature(first, 9, 12));
+    }
+
+    private static PlaybackQueue queue(String... ids) {
+        PlaybackQueue queue = new PlaybackQueue();
+        queue.replaceWith(tracks(ids), null);
+        return queue;
+    }
+
     // ------------------------------------------------ the player's composition
 
     /**

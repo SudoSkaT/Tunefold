@@ -23,6 +23,7 @@ use super::metadata_cache::MetadataCache;
 use crate::catalog::{CatalogError as ProviderError, CatalogProvider};
 use crate::domain::external_playlist::ExternalPlaylist;
 use crate::domain::source::Source;
+use crate::domain::track::Thumbnail;
 use crate::domain::{album::Album, artist::Artist, track::Track};
 use crate::media::FailureCategory;
 use crate::providers::lyrics::fetch_lrclib_lyrics;
@@ -36,7 +37,7 @@ fn cache_dir() -> std::path::PathBuf {
 /// Número máximo de intentos de resolución de stream. Cada intento fuerza un
 /// visitor_data nuevo (YouTube marca como bloqueado el del pool cacheado y sus
 /// streams responden 403 al descargar).
-const RESOLVE_ATTEMPTS: usize = 3;
+const RESOLVE_ATTEMPTS: usize = 2;
 /// Pausa entre intentos de resolución: da margen a que YouTube "desbloquee" y
 /// evita disparar el anti-bot con peticiones encadenadas.
 const RESOLVE_BACKOFF: Duration = Duration::from_secs(1);
@@ -52,7 +53,7 @@ const VERIFY_TIMEOUT: Duration = Duration::from_secs(4);
 /// Cuántos candidatos se verifican a la vez en paralelo.
 const VERIFY_CONCURRENCY: usize = 4;
 /// Tiempo máximo de espera cuando otro hilo ya está resolviendo el mismo video.
-const INFLIGHT_TIMEOUT: Duration = Duration::from_secs(30);
+const INFLIGHT_TIMEOUT: Duration = Duration::from_secs(12);
 /// Periodo de sondeo de un resolución concurrente en curso.
 const INFLIGHT_POLL: Duration = Duration::from_millis(50);
 
@@ -139,6 +140,46 @@ type ResolveOutcome = Result<Option<String>, CategorizedFail>;
 type InflightRegistry =
     tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<ResolveOutcome>>>>>;
 
+/// Removes this task's in-flight entry when the future is dropped.
+///
+/// <p>The resolver wraps provider calls in `tokio::time::timeout`. Dropping the
+/// future used to skip the explicit cleanup, leaving a dead entry that made the
+/// next play of the same video wait the full inflight timeout. A guard makes
+/// cancellation leave no trace, without holding the registry across an await.
+struct InflightCleanup {
+    registry: Arc<InflightRegistry>,
+    video_id: String,
+    shared: Arc<tokio::sync::Mutex<Option<ResolveOutcome>>>,
+}
+
+impl Drop for InflightCleanup {
+    fn drop(&mut self) {
+        if let Ok(mut inflight) = self.registry.try_lock() {
+            if inflight
+                .get(&self.video_id)
+                .is_some_and(|entry| Arc::ptr_eq(entry, &self.shared))
+            {
+                inflight.remove(&self.video_id);
+            }
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let registry = self.registry.clone();
+            let video_id = self.video_id.clone();
+            let shared = self.shared.clone();
+            handle.spawn(async move {
+                let mut inflight = registry.lock().await;
+                if inflight
+                    .get(&video_id)
+                    .is_some_and(|entry| Arc::ptr_eq(entry, &shared))
+                {
+                    inflight.remove(&video_id);
+                }
+            });
+        }
+    }
+}
+
 /// Entrada de la caché de streams.
 struct CachedStream {
     url: String,
@@ -162,10 +203,11 @@ impl YoutubeProvider {
         let cache_dir = options.cache_dir.unwrap_or_else(cache_dir);
         let _ = std::fs::create_dir_all(&cache_dir);
         let metadata_cache = MetadataCache::new(cache_dir.join("track_metadata"));
-        let client = RustyPipe::builder()
-            .storage_dir(cache_dir.to_str().unwrap_or("data/youtube"))
-            .build()
-            .expect("cliente rustypipe válido");
+        let builder =
+            RustyPipe::builder().storage_dir(cache_dir.to_str().unwrap_or("data/youtube"));
+        #[cfg(all(feature = "android", feature = "youtube"))]
+        let builder = builder.po_token_provider(super::android::po_token_provider());
+        let client = builder.build().expect("cliente rustypipe válido");
         let apply_proxy = |b: reqwest::ClientBuilder| {
             if options.disable_env_proxy {
                 b.no_proxy()
@@ -240,50 +282,76 @@ impl YoutubeProvider {
     ///      solo serviría un prefijo. La sonda fija de 1.5 MiB no cubría
     ///      archivos de 1,1–1,6 MiB, que se cortaban a los ~65 s.
     async fn stream_url_ok(&self, url: &str) -> bool {
-        let Some(first) = self.range_probe(url, 0, 1023).await else {
-            return false;
-        };
+        self.stream_check(url).await.is_ok()
+    }
+
+    /// Verifies a candidate and preserves WHY it was rejected.
+    ///
+    /// <p>A 403 is the anti-bot/IP-ban signal, not a generic dead URL. Returning
+    /// the category lets the caller stop the round instead of probing every
+    /// candidate again and turning one block into a 20-second timeout.
+    async fn stream_check(&self, url: &str) -> Result<(), CategorizedFail> {
+        let first = self
+            .range_probe(url, 0, 1023)
+            .await
+            .map_err(CategorizedFail::from_reqwest)?;
         if first.status != 206 {
-            return false;
+            return Err(CategorizedFail::from_status(first.status, "sonda inicial"));
         }
         let Some(total) = first.total.or_else(|| content_length_from_url(url)) else {
             // Sin tamaño no se puede ubicar la cola: sonda de respaldo.
-            return matches!(
-                self.range_probe(url, FAR_PROBE_START, FAR_PROBE_START + FAR_PROBE_LEN - 1)
-                    .await,
-                Some(RangeProbe { status: 206, .. })
-            );
+            let probe = self
+                .range_probe(url, FAR_PROBE_START, FAR_PROBE_START + FAR_PROBE_LEN - 1)
+                .await
+                .map_err(CategorizedFail::from_reqwest)?;
+            return if probe.status == 206 {
+                Ok(())
+            } else {
+                Err(CategorizedFail::from_status(
+                    probe.status,
+                    "sonda de respaldo",
+                ))
+            };
         };
 
         let prefix_end = total.saturating_sub(1).min(CAP_FLOOR - 1);
-        if PREFIX_PROBE_START < prefix_end
-            && !matches!(
-                self.range_probe(url, PREFIX_PROBE_START, prefix_end).await,
-                Some(RangeProbe {
-                    status: 206 | 416,
-                    ..
-                })
-            )
-        {
-            return false;
+        if PREFIX_PROBE_START < prefix_end {
+            let probe = self
+                .range_probe(url, PREFIX_PROBE_START, prefix_end)
+                .await
+                .map_err(CategorizedFail::from_reqwest)?;
+            if !matches!(probe.status, 206 | 416) {
+                return Err(CategorizedFail::from_status(
+                    probe.status,
+                    "sonda de prefijo",
+                ));
+            }
         }
 
         // La cola es la comprobación definitiva del techo: si el último byte
         // se sirve, el archivo completo es reproducible con cualquier ventana.
         if total > CAP_FLOOR {
             let tail = total - 1;
-            return matches!(
-                self.range_probe(url, tail, tail).await,
-                Some(RangeProbe { status: 206, .. })
-            );
+            let probe = self
+                .range_probe(url, tail, tail)
+                .await
+                .map_err(CategorizedFail::from_reqwest)?;
+            if probe.status != 206 {
+                return Err(CategorizedFail::from_status(probe.status, "sonda de cola"));
+            }
         }
-        true
+        Ok(())
     }
 
     /// GET con `Range` cerrado y contexto; devuelve status y, si la respuesta
-    /// lo declara, el tamaño total del recurso (`Content-Range`). `None` si la
-    /// petición falló (timeout, conexión).
-    async fn range_probe(&self, url: &str, start: u64, end: u64) -> Option<RangeProbe> {
+    /// lo declara, el tamaño total del recurso (`Content-Range`). El error se
+    /// conserva para distinguir un timeout de red de un rechazo del CDN.
+    async fn range_probe(
+        &self,
+        url: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<RangeProbe, reqwest::Error> {
         let mut req = self.verify.get(url);
         for (k, v) in STREAM_HEADERS {
             req = req.header(*k, *v);
@@ -291,15 +359,14 @@ impl YoutubeProvider {
         let response = req
             .header("Range", format!("bytes={start}-{end}"))
             .send()
-            .await
-            .ok()?;
+            .await?;
         let total = response
             .headers()
             .get("content-range")
             .and_then(|value| value.to_str().ok())
             .and_then(crate::media::transport::parse_content_range)
             .and_then(|(_, _, total)| total);
-        Some(RangeProbe {
+        Ok(RangeProbe {
             status: response.status().as_u16(),
             total,
         })
@@ -361,6 +428,11 @@ impl YoutubeProvider {
             .lock()
             .await
             .insert(video_id.to_string(), shared.clone());
+        let _cleanup = InflightCleanup {
+            registry: self.inflight.clone(),
+            video_id: video_id.to_string(),
+            shared: shared.clone(),
+        };
 
         let outcome = self.resolve_stream_inner(video_id).await;
         if let Ok(Some(url)) = &outcome {
@@ -427,6 +499,10 @@ impl YoutubeProvider {
                 || s.url.contains("mime=audio/mp4")
                 || s.url.contains("mime%3Daudio%2Fmp4")
         };
+        let score = |s: &rustypipe::model::AudioStream| {
+            let stereo = s.channels.is_none_or(|channels| channels <= 2);
+            (is_mp4(s) as u32 * 4_000_000) + (stereo as u32 * 2_000_000) + s.bitrate.min(1_999_999)
+        };
 
         for attempt in 0..RESOLVE_ATTEMPTS {
             // Cada intento parte de un visitor_data nuevo y lo fija en la
@@ -455,18 +531,30 @@ impl YoutubeProvider {
             // player.
             let mut candidates: Vec<(String, u32)> = Vec::new();
             let mut any_player = false;
+            let mut first_fail: Option<CategorizedFail> = None;
             let first = [order[0]];
             let second = [order[1]];
             let (left, right) = tokio::join!(
                 query.player_from_clients(video_id, &first),
                 query.player_from_clients(video_id, &second),
             );
-            for p in [left, right].into_iter().flatten() {
-                if !p.audio_streams.is_empty() {
-                    any_player = true;
-                    for s in &p.audio_streams {
-                        let pref = (is_mp4(s) as u32 * 1_000_000) + s.bitrate;
-                        candidates.push((s.url.clone(), pref));
+            for p in [left, right] {
+                match p {
+                    Ok(p) => {
+                        if !p.audio_streams.is_empty() {
+                            any_player = true;
+                            for s in &p.audio_streams {
+                                let pref = score(s);
+                                candidates.push((s.url.clone(), pref));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        // Conservar el motivo: antes se descartaba y una IP
+                        // bloqueada acababa pareciendo un timeout de red.
+                        if first_fail.is_none() {
+                            first_fail = Some(CategorizedFail::from_rp(e));
+                        }
                     }
                 }
             }
@@ -474,21 +562,47 @@ impl YoutubeProvider {
             // cliente rechaza (sin Desktop: la deofuscación de player.js no
             // funciona con la versión actual de rustypipe).
             if !any_player {
-                if let Ok(p) = query
+                match query
                     .player_from_clients(
                         video_id,
                         &[ClientType::Visionos, ClientType::Android, ClientType::Ios],
                     )
                     .await
                 {
-                    for s in &p.audio_streams {
-                        let pref = (is_mp4(s) as u32 * 1_000_000) + s.bitrate;
-                        candidates.push((s.url.clone(), pref));
+                    Ok(p) => {
+                        for s in &p.audio_streams {
+                            let pref = score(s);
+                            candidates.push((s.url.clone(), pref));
+                        }
+                    }
+                    Err(e) => {
+                        first_fail.get_or_insert_with(|| CategorizedFail::from_rp(e));
                     }
                 }
             }
 
-            // Prefiere MP4/AAC (rodio/symphonia decodifica AAC pero no Opus)
+            if candidates.is_empty() {
+                if let Some(fail) = first_fail.clone() {
+                    // Anti-bot, auth, rate limit and "no audio" do not improve by
+                    // asking the same IP again; only transient network failures
+                    // deserve the second round.
+                    if !matches!(
+                        fail.category,
+                        FailureCategory::Timeout | FailureCategory::NetworkFailure
+                    ) {
+                        return Err(fail);
+                    }
+                    if attempt + 1 >= RESOLVE_ATTEMPTS {
+                        return Err(fail);
+                    }
+                } else {
+                    // The player answered, it simply has no audio streams.
+                    return Ok(None);
+                }
+                continue;
+            }
+
+            // Prefiere MP4/AAC estéreo (rodio/symphonia decodifica AAC pero no Opus)
             // y luego la mayor tasa de bits. Se verifican en PARALELO con
             // timeout corto y se acepta el primero que responda 2xx: un
             // candidato muerto deja de bloquear a los demás (antes cada uno
@@ -505,22 +619,46 @@ impl YoutubeProvider {
             // por orden de COMPLETACIÓN (una variante de baja calidad podía
             // ganar la carrera a la preferida).
             let mut chosen: Option<String> = None;
+            let mut verify_fail: Option<CategorizedFail> = None;
             for batch in candidates.chunks(VERIFY_CONCURRENCY) {
                 let checks: Vec<_> = batch
                     .iter()
                     .map(|url| {
                         let url = url.clone();
-                        async move { (url.clone(), self.stream_url_ok(&url).await) }
+                        async move { (url.clone(), self.stream_check(&url).await) }
                     })
                     .collect();
                 let results = futures_util::future::join_all(checks).await;
-                if let Some((url, _)) = results.into_iter().find(|(_, ok)| *ok) {
-                    chosen = Some(url);
+                for (url, check) in results {
+                    match check {
+                        Ok(()) => {
+                            chosen = Some(url);
+                            break;
+                        }
+                        Err(fail) => {
+                            if verify_fail.is_none() {
+                                verify_fail = Some(fail);
+                            }
+                        }
+                    }
+                }
+                if chosen.is_some() {
                     break;
                 }
             }
             if let Some(url) = chosen {
                 return Ok(Some(url));
+            }
+            if let Some(fail) = verify_fail.or(first_fail) {
+                if !matches!(
+                    fail.category,
+                    FailureCategory::Timeout | FailureCategory::NetworkFailure
+                ) {
+                    return Err(fail);
+                }
+                if attempt + 1 >= RESOLVE_ATTEMPTS {
+                    return Err(fail);
+                }
             }
         }
 
@@ -568,20 +706,41 @@ pub fn classify_rp_error(e: &rustypipe::error::Error) -> FailureCategory {
                 FailureCategory::NetworkFailure
             }
         }
-        Rp::HttpStatus(code, _) => match code {
-            401 | 403 => FailureCategory::AuthenticationRequired,
-            404 => FailureCategory::Unsupported,
-            429 => FailureCategory::RateLimited,
-            500..=599 => FailureCategory::ProviderUnavailable,
-            _ => FailureCategory::Unknown,
-        },
+        Rp::HttpStatus(code, _) => classify_http_status(*code),
         Rp::Auth(_) => FailureCategory::AuthenticationRequired,
         Rp::Extraction(ex) => match ex {
-            Ex::Unavailable { .. } | Ex::NotFound { .. } => FailureCategory::Unsupported,
+            // Not every "unavailable" means the same thing. IP bans, captchas and
+            // VPN blocks are anti-bot signals: retrying them immediately is what
+            // turns one failed track into a provider-wide lockout. A transient
+            // "try again" is a rate limit, so it keeps the longer backoff.
+            Ex::Unavailable { reason, .. } => match reason {
+                rustypipe::error::UnavailabilityReason::IpBan
+                | rustypipe::error::UnavailabilityReason::VpnBan
+                | rustypipe::error::UnavailabilityReason::Captcha => {
+                    FailureCategory::AuthenticationRequired
+                }
+                rustypipe::error::UnavailabilityReason::TryAgain => FailureCategory::RateLimited,
+                _ => FailureCategory::Unsupported,
+            },
+            Ex::NotFound { .. } => FailureCategory::Unsupported,
             Ex::Botguard(_) => FailureCategory::AuthenticationRequired,
             _ => FailureCategory::InvalidResponse,
         },
         Rp::Other(_) => FailureCategory::Unknown,
+    }
+}
+
+/// Clasifica un status HTTP de googlevideo/YouTube.
+///
+/// <p>401/403 son la señal anti-bot que YouTube usa cuando el contexto o la IP
+/// no le convencen; reintentarlos de inmediato empeora el bloqueo.
+fn classify_http_status(status: u16) -> FailureCategory {
+    match status {
+        401 | 403 => FailureCategory::AuthenticationRequired,
+        404 | 410 => FailureCategory::Unsupported,
+        429 => FailureCategory::RateLimited,
+        500..=599 => FailureCategory::ProviderUnavailable,
+        _ => FailureCategory::Unknown,
     }
 }
 
@@ -599,6 +758,24 @@ impl CategorizedFail {
         let category = classify_rp_error(&e);
         Self {
             category,
+            message: e.to_string(),
+        }
+    }
+
+    fn from_status(status: u16, operation: &str) -> Self {
+        Self {
+            category: classify_http_status(status),
+            message: format!("{operation}: HTTP {status}"),
+        }
+    }
+
+    fn from_reqwest(e: reqwest::Error) -> Self {
+        Self {
+            category: if e.is_timeout() {
+                FailureCategory::Timeout
+            } else {
+                FailureCategory::NetworkFailure
+            },
             message: e.to_string(),
         }
     }
@@ -648,6 +825,20 @@ impl YoutubeProvider {
     pub async fn verify_audio_url(&self, url: &str) -> bool {
         self.stream_url_ok(url).await
     }
+}
+
+/// Projects a YouTube Music playlist search hit into provider-neutral metadata.
+fn playlist_summary(playlist: rustypipe::model::MusicPlaylistItem) -> ExternalPlaylist {
+    let mut summary = ExternalPlaylist::new(Source::YouTube, playlist.id);
+    summary.title = if playlist.name.trim().is_empty() {
+        "Lista sin título".to_string()
+    } else {
+        playlist.name
+    };
+    summary.thumbnail = best_thumbnail(&playlist.thumbnail).map(|url| Thumbnail { url });
+    summary.owner = playlist.channel.map(|channel| channel.name);
+    summary.track_count = playlist.track_count;
+    summary
 }
 
 #[async_trait]
@@ -724,6 +915,26 @@ impl CatalogProvider for YoutubeProvider {
                 album.external_id = Some(a.id.clone());
                 album
             })
+            .collect())
+    }
+
+    async fn search_playlists(
+        &self,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<ExternalPlaylist>, ProviderError> {
+        let result = self
+            .client
+            .query()
+            .music_search_playlists(query, true)
+            .await
+            .map_err(|e| map_error(e, "search_playlists"))?;
+        Ok(result
+            .items
+            .items
+            .into_iter()
+            .take(limit as usize)
+            .map(playlist_summary)
             .collect())
     }
 
@@ -1031,6 +1242,62 @@ mod tests {
         assert_eq!(candidates.len(), 4);
         assert!(candidates[0].ends_with("maxresdefault.jpg"));
         assert!(candidates[3].ends_with("default.jpg"));
+    }
+
+    #[test]
+    fn playlist_search_hits_keep_identity_metadata_and_largest_cover() {
+        let playlist = playlist_item(
+            "PL123",
+            "Mezcla nocturna",
+            serde_json::json!([
+                {"url": "small.jpg", "width": 120, "height": 90},
+                {"url": "big.jpg", "width": 720, "height": 720}
+            ]),
+            Some(("UC1", "Curador")),
+            Some(42),
+        );
+
+        let summary = playlist_summary(playlist);
+        assert_eq!(summary.external_id, "PL123");
+        assert_eq!(summary.title, "Mezcla nocturna");
+        assert_eq!(summary.owner.as_deref(), Some("Curador"));
+        assert_eq!(summary.track_count, Some(42));
+        assert_eq!(
+            summary.thumbnail.as_ref().map(|t| t.url.as_str()),
+            Some("big.jpg")
+        );
+        assert!(summary.tracks.is_empty());
+    }
+
+    #[test]
+    fn playlist_search_hits_never_have_a_blank_title() {
+        let playlist = playlist_item("PL404", "   ", serde_json::json!([]), None, None);
+
+        let summary = playlist_summary(playlist);
+        assert_eq!(summary.title, "Lista sin título");
+        assert!(summary.thumbnail.is_none());
+    }
+
+    /// The rustypipe models are `non_exhaustive`; deserialization is the only
+    /// supported way to build one outside the crate.
+    fn playlist_item(
+        id: &str,
+        name: &str,
+        thumbnail: serde_json::Value,
+        channel: Option<(&str, &str)>,
+        track_count: Option<u64>,
+    ) -> rustypipe::model::MusicPlaylistItem {
+        let channel = channel.map(|(id, name)| serde_json::json!({"id": id, "name": name}));
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "name": name,
+            "thumbnail": thumbnail,
+            "channel": channel,
+            "track_count": track_count,
+            "from_ytm": true,
+            "is_podcast": false
+        }))
+        .expect("valid MusicPlaylistItem")
     }
 
     fn sample_track() -> Track {

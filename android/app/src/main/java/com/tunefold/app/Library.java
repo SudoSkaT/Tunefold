@@ -47,6 +47,14 @@ final class Library {
     /** Insertion-ordered so listings are deterministic. */
     private final LinkedHashSet<TrackKey> liked = new LinkedHashSet<>();
     private final LinkedHashSet<TrackKey> recent = new LinkedHashSet<>();
+    /**
+     * Whole albums and playlists the user kept.
+     *
+     * <p>Insertion-ordered for the same reason as {@link #liked}: a list the
+     * user saved is a position in their library, not a set to be re-sorted.
+     */
+    private final java.util.LinkedHashMap<String, SavedCollection> collections =
+            new java.util.LinkedHashMap<>();
     private volatile Observer observer;
     private volatile boolean loaded;
     /** Bumped by every change to membership or labels; see {@link #revision()}. */
@@ -131,16 +139,20 @@ final class Library {
      * <p>Blank values are not stored, so "unknown" stays unknown instead of becoming an
      * empty string that is then asked for and never resolves.
      */
-    private void remember(TrackKey key, MediaTrack track) {
-        if (track == null) return;
+    private boolean remember(TrackKey key, MediaTrack track) {
+        if (track == null) return false;
+        boolean changed = false;
         if (track.title != null && !track.title.trim().isEmpty()) {
-            labels.put(key, track.title);
+            String previous = labels.put(key, track.title);
+            if (!track.title.equals(previous)) changed = true;
         }
         if (track.thumbnail != null && !track.thumbnail.trim().isEmpty()) {
-            thumbnails.put(key, track.thumbnail.trim());
+            String previous = thumbnails.put(key, track.thumbnail.trim());
+            if (!track.thumbnail.trim().equals(previous)) changed = true;
         }
         if (track.providerUrl != null && !track.providerUrl.trim().isEmpty()) {
-            sources.put(key, track.providerUrl.trim());
+            String previous = sources.put(key, track.providerUrl.trim());
+            if (!track.providerUrl.trim().equals(previous)) changed = true;
         }
         // La duración también es de las cosas que una fila no puede sacar de la
         // clave. Sin esto sólo vivía en memoria, mientras el proveedor la traía, y
@@ -148,16 +160,26 @@ final class Library {
         // duración: el total del reproductor caía a "desconocido" y la barra se
         // quedaba quieta en una canción que sí estaba sonando. Es el mismo motivo
         // que la portada, y por eso se guarda igual que la portada.
-        if (track.durationMs > 0L) durations.put(key, track.durationMs);
+        if (track.durationMs > 0L) {
+            Long previous = durations.put(key, track.durationMs);
+            if (previous == null || previous.longValue() != track.durationMs) changed = true;
+        }
         // El artista es lo mismo que la portada y la duración: una fila
         // reconstruida a partir de la identidad no puede sacarlo de ningún sitio,
         // y sin él la lista vuelve sin nombre de artista después de un reinicio.
         String rememberedArtist = (track.artist == null || track.artist.trim().isEmpty())
                 ? (track.channel == null ? "" : track.channel.trim())
                 : track.artist.trim();
-        if (!rememberedArtist.isEmpty()) artists.put(key, rememberedArtist);
+        if (!rememberedArtist.isEmpty()) {
+            String previous = artists.put(key, rememberedArtist);
+            if (!rememberedArtist.equals(previous)) changed = true;
+        }
         String rememberedAlbum = track.album == null ? "" : track.album.trim();
-        if (!rememberedAlbum.isEmpty()) albums.put(key, rememberedAlbum);
+        if (!rememberedAlbum.isEmpty()) {
+            String previous = albums.put(key, rememberedAlbum);
+            if (!rememberedAlbum.equals(previous)) changed = true;
+        }
+        return changed;
     }
 
     /**
@@ -171,8 +193,12 @@ final class Library {
      */
     boolean learnMetadata(TrackKey key, MediaTrack track) {
         if (key == null || track == null || !isLiked(key)) return false;
-        synchronized (lock) { remember(key, track); }
-        persistAsync();
+        boolean changed;
+        synchronized (lock) {
+            changed = remember(key, track);
+            if (changed) revision++;
+        }
+        if (changed) persistAsync();
         return true;
     }
 
@@ -211,6 +237,48 @@ final class Library {
      * for downloads.
      */
     int revision() { return revision; }
+
+    // --------------------------------------------------------- collections
+
+    /** Whether this whole album or playlist is currently kept in L1K3D. */
+    boolean isCollectionSaved(SavedCollection collection) {
+        if (collection == null || collection.id.isEmpty()) return false;
+        synchronized (lock) { return collections.containsKey(collection.key()); }
+    }
+
+    /** Every kept album and playlist, in the order they were saved. */
+    List<SavedCollection> savedCollections() {
+        synchronized (lock) { return new ArrayList<>(collections.values()); }
+    }
+
+    /**
+     * Adds, updates or removes a whole-list membership.
+     *
+     * <p>Unlike a track like, this is metadata the user can improve by opening
+     * the list: the provider may return a better title or cover than the search
+     * result carried. Updating an already-saved list is therefore allowed, but
+     * only a real change is persisted and announced.
+     *
+     * @return {@code true} when the library actually changed
+     */
+    boolean setCollectionSaved(SavedCollection collection, boolean saved) {
+        if (collection == null || collection.id.isEmpty()) return false;
+        boolean changed;
+        synchronized (lock) {
+            if (saved) {
+                SavedCollection previous = collections.get(collection.key());
+                changed = !collection.equals(previous);
+                if (changed) collections.put(collection.key(), collection);
+            } else {
+                changed = collections.remove(collection.key()) != null;
+            }
+        }
+        if (changed) {
+            persistNow();
+            notifyChanged();
+        }
+        return changed;
+    }
 
     // -------------------------------------------------------------- recents
 
@@ -277,7 +345,7 @@ final class Library {
                 // than crash. The next write repairs the file.
                 android.util.Log.w("Tunefold", "library unreadable: " + unreadable);
             }
-            changed = !liked.isEmpty() || !labels.isEmpty();
+            changed = !liked.isEmpty() || !labels.isEmpty() || !collections.isEmpty();
         }
         // Membership arrived from disk after the screen had already drawn an empty
         // L1K3D; without this the revision would still read "never changed" and the
@@ -309,6 +377,8 @@ final class Library {
      * the user their whole library.
      */
     private void parse(String text) {
+        java.util.LinkedHashMap<String, CollectionDraft> drafts =
+                new java.util.LinkedHashMap<>();
         for (String line : text.split("\n")) {
             // No trim(): the separator and the id must survive verbatim.
             if (line.length() < 4 || line.charAt(1) != SEPARATOR) continue;
@@ -353,7 +423,46 @@ final class Library {
                 if (!value.isEmpty()) albums.put(key, value.trim());
             } else if (kind == 'r') {
                 recent.add(key);
+            } else if (kind == 's' || kind == 'n' || kind == 'o'
+                    || kind == 'p' || kind == 'c') {
+                String collectionKey = provider + SEPARATOR + id;
+                CollectionDraft draft = drafts.get(collectionKey);
+                if (draft == null) {
+                    draft = new CollectionDraft();
+                    drafts.put(collectionKey, draft);
+                }
+                if (kind == 's') {
+                    // The membership record is what makes the following fields
+                    // matter; fields are tolerated in any order because a save
+                    // rewrites the whole block and older files may not agree.
+                    draft.saved = true;
+                } else if (!value.isEmpty()) {
+                    if (kind == 'n') draft.title = value;
+                    else if (kind == 'o') draft.owner = value;
+                    else if (kind == 'p') draft.thumbnail = value;
+                    else {
+                        try {
+                            int count = Integer.parseInt(value.trim());
+                            if (count > 0) draft.trackCount = count;
+                        } catch (NumberFormatException notANumber) {
+                            // A list without a known length is still a list.
+                        }
+                    }
+                }
             }
+        }
+        for (java.util.Map.Entry<String, CollectionDraft> entry : drafts.entrySet()) {
+            CollectionDraft draft = entry.getValue();
+            if (!draft.saved) continue;
+            String collectionKey = entry.getKey();
+            int split = collectionKey.indexOf(SEPARATOR);
+            if (split <= 0) continue;
+            String provider = collectionKey.substring(0, split);
+            String id = collectionKey.substring(split + 1);
+            SavedCollection.Kind collectionKind = "Playlist".equals(provider)
+                    ? SavedCollection.Kind.PLAYLIST : SavedCollection.Kind.ALBUM;
+            collections.put(collectionKey, new SavedCollection(collectionKind, id,
+                    draft.title, draft.owner, draft.thumbnail, draft.trackCount));
         }
         // Cover and source records describe members, and only members are ever
         // described. Dropping the orphans after the fact — rather than while parsing —
@@ -363,6 +472,15 @@ final class Library {
         durations.keySet().removeIf(key -> !liked.contains(key));
         dropUnremembered(artists);
         dropUnremembered(albums);
+    }
+
+    /** Fields collected for one saved list, in any record order. */
+    private static final class CollectionDraft {
+        boolean saved;
+        String title;
+        String owner;
+        String thumbnail;
+        int trackCount = -1;
     }
 
     /** Forgets a remembered field whose identity is not a member any more. */
@@ -475,6 +593,10 @@ final class Library {
             labels.clear();
             thumbnails.clear();
             sources.clear();
+            durations.clear();
+            artists.clear();
+            albums.clear();
+            collections.clear();
             liked.addAll(likedKeys);
             recent.addAll(recentKeys);
             loaded = true;
@@ -597,6 +719,18 @@ final class Library {
                 appendField(text, 'a', key, artists.get(key));
                 appendField(text, 'b', key, albums.get(key));
             }
+            for (SavedCollection collection : collections.values()) {
+                text.append('s').append(SEPARATOR).append(collection.storageProvider())
+                        .append(SEPARATOR).append(collection.id).append('\n');
+                appendCollectionField(text, 'n', collection, collection.title);
+                appendCollectionField(text, 'o', collection, collection.owner);
+                appendCollectionField(text, 'p', collection, collection.thumbnail);
+                if (collection.trackCount > 0) {
+                    text.append('c').append(SEPARATOR).append(collection.storageProvider())
+                            .append(SEPARATOR).append(collection.id).append(SEPARATOR)
+                            .append(collection.trackCount).append('\n');
+                }
+            }
             for (TrackKey key : recent) {
                 text.append('r').append(SEPARATOR).append(key.provider()).append(SEPARATOR)
                         .append(key.providerTrackId()).append('\n');
@@ -613,6 +747,14 @@ final class Library {
                 .append(oneLine(value)).append('\n');
     }
 
+    private static void appendCollectionField(StringBuilder text, char kind,
+            SavedCollection collection, String value) {
+        if (value == null || value.isEmpty()) return;
+        text.append(kind).append(SEPARATOR).append(collection.storageProvider())
+                .append(SEPARATOR).append(collection.id).append(SEPARATOR)
+                .append(oneLine(value)).append('\n');
+    }
+
     /** Test hook: parses a serialized representation into a fresh library. */
     void loadFromForTest(String text) {
         synchronized (lock) {
@@ -624,6 +766,7 @@ final class Library {
             durations.clear();
             artists.clear();
             albums.clear();
+            collections.clear();
             loaded = true;
             // Delegates to the one parser so tests cannot drift from disk.
             parse(text);

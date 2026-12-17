@@ -68,6 +68,19 @@ pub trait CatalogProvider: std::fmt::Debug + Send + Sync {
         Err(CatalogError::Other("playlist not supported".to_string()))
     }
 
+    /// Searches provider-hosted playlists.
+    ///
+    /// <p>Results carry metadata only; entries are fetched through
+    /// [`CatalogProvider::playlist`]. A provider that does not expose playlist
+    /// search returns an empty list instead of failing the whole search.
+    async fn search_playlists(
+        &self,
+        _query: &str,
+        _limit: u32,
+    ) -> Result<Vec<ExternalPlaylist>, CatalogError> {
+        Ok(Vec::new())
+    }
+
     /// Recomendados de un video. `Ok(vec![])` si la fuente no los expone.
     async fn related(&self, _video_id: &str) -> Result<Vec<Track>, CatalogError> {
         Ok(Vec::new())

@@ -24,6 +24,8 @@ final class DiscoveryTile extends LinearLayout {
     private final TextView subtitle;
     private final TextView category;
     private Variant variant = Variant.COMPACT;
+    private String identity = "";
+    private String coverSource = "";
 
     DiscoveryTile(Context context) {
         super(context);
@@ -72,6 +74,14 @@ final class DiscoveryTile extends LinearLayout {
     }
 
     Variant variant() { return variant; }
+
+    String identity() { return identity; }
+
+    void setIdentity(String value) { identity = value == null ? "" : value; }
+
+    String coverSource() { return coverSource; }
+
+    void setCoverSource(String value) { coverSource = value == null ? "" : value; }
 
     void setTitle(CharSequence value) { title.setText(value == null ? "" : value); updateDescription(); }
     void setSubtitle(CharSequence value) { subtitle.setText(value == null ? "" : value); updateDescription(); }

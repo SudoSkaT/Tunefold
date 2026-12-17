@@ -99,6 +99,21 @@ public class NavigationRulesTest {
         assertEquals(0, LibrarySurface.limit(0));
     }
 
+    /** Albums and playlists share a screen but not a shelf. */
+    @Test public void savedListsAreGroupedByCategory() {
+        SavedCollection album = new SavedCollection(SavedCollection.Kind.ALBUM,
+                "AL1", "Álbum", "", "", 3);
+        SavedCollection playlist = new SavedCollection(SavedCollection.Kind.PLAYLIST,
+                "PL1", "Lista", "", "", 9);
+        java.util.List<SavedCollection> all = java.util.Arrays.asList(playlist, album, playlist);
+
+        assertEquals(1, LibrarySurface.ofKind(all, SavedCollection.Kind.ALBUM).size());
+        assertEquals("AL1", LibrarySurface.ofKind(all, SavedCollection.Kind.ALBUM)
+                .get(0).id);
+        assertEquals(2, LibrarySurface.ofKind(all, SavedCollection.Kind.PLAYLIST).size());
+        assertTrue(LibrarySurface.ofKind(null, SavedCollection.Kind.ALBUM).isEmpty());
+    }
+
     // ----------------------------------------------------------------- rows
 
     /** A row's status is what the track IS, not a menu of what it could become. */
@@ -113,6 +128,8 @@ public class NavigationRulesTest {
                 DownloadState.Phase.DOWNLOADING, -1, false));
         assertEquals("SAVING 42%", TrackRow.statusOf(
                 DownloadState.Phase.DOWNLOADING, 42, false));
+        assertEquals("QUEUED", TrackRow.statusOf(
+                DownloadState.Phase.QUEUED, -1, false));
         assertEquals("PREPARING", TrackRow.statusOf(
                 DownloadState.Phase.RESOLVING_SOURCE, -1, false));
     }
@@ -123,5 +140,18 @@ public class NavigationRulesTest {
                 DownloadState.Phase.COMPLETED, -1, true));
         assertEquals("FAILED", TrackRow.statusOf(
                 DownloadState.Phase.FAILED, -1, false));
+    }
+
+    /** A list in L1K3D is saved, not liked; the row must not call it a song. */
+    @Test public void aSavedCollectionSaysSavedNotLiked() {
+        MediaTrack playlist = new MediaTrack("Playlist", "PL1", "Lista", "Curador",
+                "", "", "artist", -1, "", "", "{}");
+        MediaTrack album = new MediaTrack("Album", "AL1", "Disco", "Banda",
+                "", "", "artist", -1, "", "", "{}");
+        MediaTrack song = new MediaTrack("YouTube", "v1", "Canción", "Artista",
+                "", "", "artist", -1, "", "", "{}");
+        assertEquals("SAVED", TrackRow.statusOf(playlist, DownloadState.Phase.IDLE, -1, true));
+        assertEquals("SAVED", TrackRow.statusOf(album, DownloadState.Phase.IDLE, -1, true));
+        assertEquals("LIKED", TrackRow.statusOf(song, DownloadState.Phase.IDLE, -1, true));
     }
 }

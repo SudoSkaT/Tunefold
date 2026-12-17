@@ -68,6 +68,7 @@ def rustBuildTasks = rustTargets.collect { rustTarget ->
         inputs.files fileTree(repositoryRoot) {
             include 'Cargo.toml', 'Cargo.lock', 'build.rs', 'src/**'
         }
+        inputs.property('rustFeatures', youtubeEnabled ? 'android-youtube' : 'android')
         outputs.file rustLibrary
         doLast {
             if (!rustLibrary.isFile()) {

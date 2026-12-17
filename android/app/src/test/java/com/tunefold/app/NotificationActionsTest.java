@@ -33,6 +33,13 @@ public class NotificationActionsTest {
                 new PlaybackQueue(), 0, true, false, false, 0L);
     }
 
+    private static PlaybackSession.Snapshot snapshot(MediaTrack track) {
+        TrackKey key = track == null ? null : track.key();
+        return new PlaybackSession.Snapshot(PlaybackState.PLAYING, track, key, null,
+                false, false, DownloadState.idle(key), new PlaybackQueue(), 0,
+                true, false, false, 0L);
+    }
+
     @Test public void likeIsReachableWithoutExpandingTheNotification() {
         assertArrayEquals(new int[] { 0, 1, 2 },
                 PlaybackNotification.compactActionIndices());
@@ -96,6 +103,17 @@ public class NotificationActionsTest {
         assertNotEquals(idle, busy);
     }
 
+    @Test public void completedMetadataMovesTheContentKey() {
+        MediaTrack bare = new MediaTrack("YouTube", "a", "Title", "", "", "", "artist",
+                -1L, "", "", "{}");
+        MediaTrack completed = bare.withFallbacks(
+                "Remembered Artist", "Remembered Album", 213_000L,
+                "https://img.example/a.jpg", "https://video.example/a");
+
+        assertNotEquals(PlaybackNotification.contentKey(snapshot(bare)),
+                PlaybackNotification.contentKey(snapshot(completed)));
+    }
+
     @Test public void downloadProgressAloneDoesNotReNotify() {
         // The notification shows the download as a state, never as a number:
         // a 200ms progress tick must not rebuild it.
@@ -116,9 +134,13 @@ public class NotificationActionsTest {
 
     @Test public void downloadIconOffersCancelWhileActive() {
         assertEquals(Icon.CLOSE, PlaybackNotification.downloadIconFor(
+                DownloadState.Phase.QUEUED));
+        assertEquals(Icon.CLOSE, PlaybackNotification.downloadIconFor(
                 DownloadState.Phase.RESOLVING_SOURCE));
         assertEquals(Icon.CLOSE, PlaybackNotification.downloadIconFor(
                 DownloadState.Phase.DOWNLOADING));
+        assertEquals("Cancel download", PlaybackNotification.downloadTitleFor(
+                DownloadState.Phase.QUEUED));
     }
 
     @Test public void downloadIconOffersRetryWhenRetryable() {

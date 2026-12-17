@@ -16,6 +16,8 @@ final class DownloadState {
     enum Phase {
         /** Nothing requested. */
         IDLE,
+        /** Accepted into a batch, but the concurrency window is full. */
+        QUEUED,
         /** Resolving a fresh playable source before any bytes move. */
         RESOLVING_SOURCE,
         /** Bytes are being written to the {@code .part} file. */
@@ -77,6 +79,9 @@ final class DownloadState {
     /** A download is in flight and must not be started again. */
     boolean isActive() { return phase == Phase.DOWNLOADING || phase == Phase.RESOLVING_SOURCE; }
 
+    /** Accepted for a batch, waiting for a free transfer slot. */
+    boolean isQueued() { return phase == Phase.QUEUED; }
+
     boolean isDownloaded() {
         return phase == Phase.COMPLETED || phase == Phase.ALREADY_DOWNLOADED;
     }
@@ -86,6 +91,7 @@ final class DownloadState {
     /** Short label for the UI. */
     String label() {
         switch (phase) {
+            case QUEUED: return "Queued";
             case RESOLVING_SOURCE: return "Resolving source";
             case DOWNLOADING: {
                 int percent = progressPercent();

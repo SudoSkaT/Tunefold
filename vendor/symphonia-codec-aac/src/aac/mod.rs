@@ -323,10 +323,6 @@ impl AacDecoder {
         }
 
         if self.m4ainfo.channels == 0 {
-            if pce.channels > 2 {
-                return unsupported_error("aac: aac too complex");
-            }
-
             let Some(layout) = map_channels(pce.channels as u32) else {
                 return unsupported_error("aac: pce channel layout");
             };
@@ -513,8 +509,11 @@ impl Decoder for AacDecoder {
 
         //print!("edata:"); for s in edata.iter() { print!(" {:02X}", *s);}println!("");
 
-        if (m4ainfo.otype != M4AType::Lc) || (m4ainfo.channels > 2) || (m4ainfo.samples != 1024) {
-            return unsupported_error("aac: aac too complex");
+        if m4ainfo.otype != M4AType::Lc {
+            return unsupported_error("aac: only AAC-LC core is supported");
+        }
+        if m4ainfo.samples != 1024 {
+            return unsupported_error("aac: only 1024-sample frames are supported");
         }
 
         // Placeholder until the in-band PCE (if any) reveals the real layout.
@@ -522,7 +521,10 @@ impl Decoder for AacDecoder {
             Some(Channels::FRONT_LEFT)
         }
         else {
-            map_channels(m4ainfo.channels as u32)
+            let Some(layout) = map_channels(m4ainfo.channels as u32) else {
+                return unsupported_error("aac: unsupported channel layout");
+            };
+            Some(layout)
         };
         let spec = SignalSpec::new(m4ainfo.srate, layout.unwrap());
 
@@ -569,5 +571,35 @@ impl Decoder for AacDecoder {
 
     fn last_decoded(&self) -> AudioBufferRef<'_> {
         self.buf.as_audio_buffer_ref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::M4AInfo;
+    use super::M4AType;
+
+    #[test]
+    fn explicit_sbr_asc_unwraps_to_aac_lc_core() {
+        let mut info = M4AInfo::new();
+        info.read(&[0x2b, 0x92, 0x08, 0x00]).unwrap();
+
+        assert_eq!(info.otype, M4AType::Lc);
+        assert_eq!(info.srate, 22_050);
+        assert_eq!(info.channels, 2);
+        assert_eq!(info.samples, 1024);
+        assert_eq!(info.sbr_ps_info, Some((44_100, 0)));
+    }
+
+    #[test]
+    fn explicit_ps_asc_unwraps_to_aac_lc_core() {
+        let mut info = M4AInfo::new();
+        info.read(&[0xeb, 0x92, 0x08, 0x00]).unwrap();
+
+        assert_eq!(info.otype, M4AType::Lc);
+        assert_eq!(info.srate, 22_050);
+        assert_eq!(info.channels, 2);
+        assert_eq!(info.samples, 1024);
+        assert_eq!(info.sbr_ps_info, Some((44_100, 0)));
     }
 }

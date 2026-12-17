@@ -35,6 +35,8 @@ final class SearchSurface extends SectionSurface {
         SEARCH,
         /** Album search. */
         SEARCH_ALBUMS,
+        /** Playlist search. */
+        SEARCH_PLAYLISTS,
         /** Artist search. */
         SEARCH_ARTISTS,
         /** A stream to play. */
@@ -132,12 +134,15 @@ final class SearchSurface extends SectionSurface {
         // Mode chips: tracks vs albums.
         LinearLayout modes = new LinearLayout(context);
         modes.setOrientation(LinearLayout.HORIZONTAL);
-        for (Intent candidate : new Intent[] { Intent.SEARCH, Intent.SEARCH_ALBUMS, Intent.SEARCH_ARTISTS }) {
+        for (Intent candidate : new Intent[] { Intent.SEARCH, Intent.SEARCH_ALBUMS,
+                Intent.SEARCH_PLAYLISTS, Intent.SEARCH_ARTISTS }) {
             android.widget.Button button = new android.widget.Button(context);
             String label = candidate == Intent.SEARCH ? "Pistas"
-                    : (candidate == Intent.SEARCH_ALBUMS ? "Álbumes" : "Artistas");
+                    : (candidate == Intent.SEARCH_ALBUMS ? "Álbumes"
+                    : (candidate == Intent.SEARCH_PLAYLISTS ? "Listas" : "Artistas"));
             Icon glyph = candidate == Intent.SEARCH ? Icon.LIST_MUSIC
-                    : (candidate == Intent.SEARCH_ALBUMS ? Icon.DISC_3 : Icon.MIC_VOCAL);
+                    : (candidate == Intent.SEARCH_ALBUMS ? Icon.DISC_3
+                    : (candidate == Intent.SEARCH_PLAYLISTS ? Icon.QUEUE : Icon.MIC_VOCAL));
             button.setText(label);
             IconDrawable icon = new IconDrawable(glyph);
             icon.setColor(DesignTokens.Palette.ON_SURFACE_MUTED);
@@ -149,7 +154,13 @@ final class SearchSurface extends SectionSurface {
             button.setTextColor(DesignTokens.Palette.ON_SURFACE);
             button.setBackground(MainActivity.roundDrawable(
                     DesignTokens.Palette.SURFACE_RAISED, DesignTokens.RADIUS_MEDIUM));
-            button.setOnClickListener(view -> selectMode(candidate));
+            button.setOnClickListener(view -> {
+                selectMode(candidate);
+                // An empty field has nothing to submit, so selecting a mode is the
+                // moment its local contents (downloads, saved lists) become useful.
+                if (trimmed().isEmpty()) searchHost.onSearchEmpty(candidate);
+            });
+
             modeButtons.add(button);
             modes.addView(button, new LinearLayout.LayoutParams(0,
                     LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
@@ -190,7 +201,8 @@ final class SearchSurface extends SectionSurface {
     }
 
     private void renderModes() {
-        Intent[] values = { Intent.SEARCH, Intent.SEARCH_ALBUMS, Intent.SEARCH_ARTISTS };
+        Intent[] values = { Intent.SEARCH, Intent.SEARCH_ALBUMS,
+                Intent.SEARCH_PLAYLISTS, Intent.SEARCH_ARTISTS };
         for (int index = 0; index < modeButtons.size(); index++) {
             android.widget.Button button = modeButtons.get(index);
             boolean active = values[index] == mode;
@@ -334,5 +346,36 @@ final class SearchSurface extends SectionSurface {
         } catch (java.net.URISyntaxException malformed) {
             return false;
         }
+    }
+
+    /**
+     * The playlist id inside a pasted link, or {@code null} when it is not one.
+     *
+     * <p>A {@code list=} with a {@code v=} beside it is a video that happens to be
+     * inside a list: the link is asking to play that song, not to save the list.
+     * Without {@code v=} the link is the list itself. Both YouTube's watch URLs
+     * and the share URLs carry the id in the same query parameter, so the parser
+     * does not need to grow per host.
+     */
+    static String playlistIdFromUrl(String query) {
+        if (!isUrl(query) || hasQueryParam(query, "v")) return null;
+        String value = query.trim();
+        // youtu.be/ID is the short form of one video, whatever else rides along.
+        if (value.toLowerCase(java.util.Locale.ROOT).contains("youtu.be/")) return null;
+        int marker = value.indexOf("list=");
+        if (marker < 0) return null;
+        int start = marker + "list=".length();
+        int end = value.indexOf('&', start);
+        if (end < 0) end = value.length();
+        String id = value.substring(start, end);
+        return id.isEmpty() ? null : id;
+    }
+
+    private static boolean hasQueryParam(String value, String name) {
+        String needle = name + "=";
+        int marker = value.indexOf('?' + needle);
+        if (marker >= 0) return true;
+        marker = value.indexOf('&' + needle);
+        return marker >= 0;
     }
 }

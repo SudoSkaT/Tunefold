@@ -172,7 +172,7 @@ final class ProgressControl extends LinearLayout {
      * de mirarla en un teléfono.
      */
     static String totalFor(long durationMs) {
-        return durationMs > 0L ? TimeFormat.time(durationMs) : UNKNOWN_TOTAL;
+        return TimeFormat.known(durationMs) ? TimeFormat.time(durationMs) : UNKNOWN_TOTAL;
     }
 
     /** Vacía la superficie; se usa cuando no suena nada. */

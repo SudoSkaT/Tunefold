@@ -63,6 +63,10 @@ final class NowPlayingView implements ArtworkTheme.AccentListener {
         void onCreateArtistRadio();
         /** Stops the radio station; the queue stays as it stands. */
         void onStopRadio();
+        /** Reorders the generated station around the current track. */
+        void onShuffleRadio();
+        /** Queues everything the active station has generated so far. */
+        void onDownloadRadio();
     }
 
     /** Which shelf the player shows below the transport. */
@@ -147,6 +151,8 @@ final class NowPlayingView implements ArtworkTheme.AccentListener {
     private ShelfTabBar tabBar;
     /** Radio apagada: armar estación por canción o por artista. */
     private LinearLayout radioPane;
+    /** Radio encendida: las acciones de la estación que está armando. */
+    private LinearLayout radioTools;
     /** What an empty shelf says, instead of blank space. */
     private TextView emptyHint;
     private final IconButton previous;
@@ -406,6 +412,7 @@ final class NowPlayingView implements ArtworkTheme.AccentListener {
         // a repaint, which made cancellation look broken (§8, §26).
         download.setOnClickListener(ignored -> {
             switch (renderedDownloadPhase) {
+                case QUEUED:
                 case RESOLVING_SOURCE:
                 case DOWNLOADING:
                     actions.onCancelDownload();
@@ -478,6 +485,34 @@ final class NowPlayingView implements ArtworkTheme.AccentListener {
                 () -> actions.onCreateArtistRadio()));
         details.addView(radioPane, details.indexOfChild(upNext),
                 new LinearLayout.LayoutParams(-1, -2));
+
+        // La estación encendida tiene sus propias acciones: lo generado se puede
+        // bajar o reordenar sin salir del reproductor.
+        radioTools = new LinearLayout(context);
+        radioTools.setOrientation(LinearLayout.HORIZONTAL);
+        radioTools.setGravity(Gravity.CENTER_VERTICAL);
+        radioTools.setVisibility(View.GONE);
+        TextView radioCaption = queueHeader();
+        radioCaption.setText("RADIO GENERADA");
+        radioCaption.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        radioCaption.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START);
+        radioTools.addView(radioCaption, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        int radioTarget = DesignTokens.dp(DesignTokens.CONTROL_TARGET);
+        IconButton radioShuffle = new IconButton(context);
+        radioShuffle.setAction(Icon.SHUFFLE, "Shuffle radio queue");
+        radioShuffle.setOnClickListener(ignored -> actions.onShuffleRadio());
+        radioTools.addView(radioShuffle, new LinearLayout.LayoutParams(
+                radioTarget, radioTarget));
+        IconButton radioDownload = new IconButton(context);
+        radioDownload.setAction(Icon.DOWNLOAD, "Download the radio queue");
+        radioDownload.setOnClickListener(ignored -> actions.onDownloadRadio());
+        radioTools.addView(radioDownload, new LinearLayout.LayoutParams(
+                radioTarget, radioTarget));
+        LinearLayout.LayoutParams radioToolsParams =
+                new LinearLayout.LayoutParams(-1, -2);
+        radioToolsParams.topMargin = DesignTokens.dp(DesignTokens.GAP_TIGHT);
+        details.addView(radioTools, details.indexOfChild(upNext), radioToolsParams);
 
         // Lo que dice una repisa vacía, en vez de un hueco mudo.
         emptyHint = new TextView(context);
@@ -1205,6 +1240,7 @@ final class NowPlayingView implements ArtworkTheme.AccentListener {
         setVisible(upNext, showQueue && !queueEmpty);
         setVisible(recommended, showRecs && !recsEmpty);
         setVisible(radioPane, showRadioPane);
+        setVisible(radioTools, selectedTab == Tab.RADIO && radioOn);
         if ((showQueue && queueEmpty) || (showRecs && recsEmpty)) {
             setText(emptyHint, showRecs
                     ? "Nada recomendado por aquí todavía."
@@ -1541,7 +1577,7 @@ final class NowPlayingView implements ArtworkTheme.AccentListener {
     /** Attribution and duration for a recommended row, or "" when unknown. */
     private static String recommendedInfo(MediaTrack track) {
         String who = track.artist.isEmpty() ? track.channel : track.artist;
-        if (track.durationMs > 0L) {
+        if (TimeFormat.known(track.durationMs)) {
             String duration = TimeFormat.time(track.durationMs);
             return who.isEmpty() ? duration : who + " • " + duration;
         }
@@ -1925,6 +1961,7 @@ final class NowPlayingView implements ArtworkTheme.AccentListener {
 
     private static SecondaryActionButton.Phase downloadPhaseOf(DownloadState.Phase phase) {
         switch (phase) {
+            case QUEUED:
             case RESOLVING_SOURCE: return SecondaryActionButton.Phase.PENDING;
             case DOWNLOADING: return SecondaryActionButton.Phase.RUNNING;
             case COMPLETED:
@@ -1944,6 +1981,7 @@ final class NowPlayingView implements ArtworkTheme.AccentListener {
      */
     private static CharSequence downloadDescription(DownloadState.Phase phase, int percent) {
         switch (phase) {
+            case QUEUED: return "Queued for download. Double tap to cancel.";
             case RESOLVING_SOURCE: return "Preparing download. Double tap to cancel.";
             case DOWNLOADING:
                 return percent >= 0
