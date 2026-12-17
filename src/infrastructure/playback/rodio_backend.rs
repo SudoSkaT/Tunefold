@@ -599,6 +599,7 @@ impl PlaybackEngine for RodioBackend {
         // bloquea hasta que lleguen los primeros bytes; se hace en un hilo de
         // bloqueo para no ocupar un worker de tokio mientras bufferea.
         let reader = StreamReader::new(buffer.clone());
+        let buffer_decode = buffer.clone();
         let bus_decode = self.bus.clone();
         let generation_decode = self.generation.clone();
         let source = match tokio::task::spawn_blocking(move || {
@@ -607,8 +608,17 @@ impl PlaybackEngine for RodioBackend {
                 // decoder, este error pertenece a una sesión vieja: no debe
                 // publicarse en el bus (la UI lo asociaría al track nuevo).
                 if generation_decode.load(Ordering::SeqCst) == gen {
-                    bus_decode.emit(PlaybackEvent::Error(format!("decodificar stream: {e}")));
-                    PlaybackError::Decode(format!("decodificar stream: {e}"))
+                    // Un fallo de transporte durante la cabecera llega aquí
+                    // envuelto por symphonia como error de inicialización. La
+                    // causa real manda: clasificarlo como decodificación
+                    // impediría la recuperación con una URL fresca.
+                    if let Some(transport_error) = buffer_decode.error() {
+                        bus_decode.emit(PlaybackEvent::Error(transport_error.clone()));
+                        PlaybackError::Transport(transport_error)
+                    } else {
+                        bus_decode.emit(PlaybackEvent::Error(format!("decodificar stream: {e}")));
+                        PlaybackError::Decode(format!("decodificar stream: {e}"))
+                    }
                 } else {
                     PlaybackError::Transport("reproducción reemplazada por otra orden".to_string())
                 }
@@ -626,7 +636,7 @@ impl PlaybackEngine for RodioBackend {
                 self.reset_after_failed_play(Some(&buffer), gen);
                 tracing::warn!(session_id = gen, error = %join_error, "playback_decode_init_join_failed");
                 return Err(PlaybackError::Transport(format!(
-                    "decodificar stream: {join_error}"
+                    "inicio del decodificador abortado: {join_error}"
                 )));
             }
         };
@@ -1050,9 +1060,12 @@ impl StreamBuffer {
         self.consumed.load(Ordering::Relaxed)
     }
 
-    /// Registra la posición más lejana leída por un `StreamReader`.
+    /// Registra la posición actual leída por un `StreamReader`.
+    ///
+    /// No es un máximo histórico: tras un seek hacia atrás el margen
+    /// disponible vuelve a crecer y debe reflejar la posición real.
     fn note_consumed(&self, pos: u64) {
-        self.consumed.fetch_max(pos, Ordering::Relaxed);
+        self.consumed.store(pos, Ordering::Relaxed);
     }
 
     fn set_bps_ema(&self, bps: u64) {
@@ -1145,7 +1158,13 @@ impl Seek for StreamReader {
             SeekFrom::Current(delta) => self.pos as i64 + delta,
             SeekFrom::End(off) => {
                 let mut s = self.shared.inner.lock().unwrap();
-                while !s.eof && s.err.is_none() {
+                loop {
+                    if let Some(e) = &s.err {
+                        return Err(io::Error::other(e.clone()));
+                    }
+                    if s.eof {
+                        break;
+                    }
                     self.shared.mark_stalled();
                     s = self.shared.cv.wait(s).unwrap();
                     self.shared.clear_stalled();
@@ -1240,6 +1259,40 @@ mod tests {
         assert!(BufferPolicy::adaptive_start(1.0, 1_000_000.0) <= 4.5);
         // Sin bitrate de reproducción conocido: velocidad infinita → 1.5 s.
         assert_eq!(BufferPolicy::adaptive_start(500_000.0, 0.0), 1.5);
+    }
+
+    #[test]
+    fn seek_backward_restores_the_buffered_margin() {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let buffer = Arc::new(StreamBuffer::new());
+        buffer.set_bitrate(8);
+        buffer.append(&[0u8; 100]);
+        buffer.finish();
+
+        let mut reader = StreamReader::new(buffer.clone());
+        let mut out = [0u8; 80];
+        reader.read_exact(&mut out).unwrap();
+        assert_eq!(buffer.consumed(), 80);
+
+        reader.seek(SeekFrom::Start(20)).unwrap();
+        assert_eq!(buffer.consumed(), 20);
+        assert!(
+            (buffer.buffered_secs() - 80.0).abs() < 0.01,
+            "tras rebobinar, el margen es todo lo descargado tras la nueva posición"
+        );
+    }
+
+    #[test]
+    fn seek_from_end_propagates_a_stream_error() {
+        use std::io::{Seek, SeekFrom};
+
+        let buffer = Arc::new(StreamBuffer::new());
+        buffer.fail("el stream se cortó".to_string());
+        let mut reader = StreamReader::new(buffer);
+
+        let error = reader.seek(SeekFrom::End(0)).unwrap_err();
+        assert!(error.to_string().contains("el stream se cortó"));
     }
 
     #[test]

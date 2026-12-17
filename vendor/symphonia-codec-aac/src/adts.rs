@@ -99,7 +99,10 @@ impl AdtsHeader {
         let mut bs = BitReaderLtr::new(&buf[2..AdtsHeader::SIZE]);
 
         // Profile
-        let profile = M4A_TYPES[bs.read_bits_leq32(2)? as usize + 1];
+        let profile = match bs.read_bits_leq32(2)? {
+            idx @ 0..=2 => M4A_TYPES[idx as usize + 1],
+            _ => M4AType::Reserved,
+        };
 
         // Sample rate index.
         let sample_rate = match bs.read_bits_leq32(4)? as usize {

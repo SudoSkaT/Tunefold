@@ -160,6 +160,7 @@ pub async fn download_to_local_media_bounded(
     let expected = total;
     let mut part = PartWriter::open(&part_path)?;
     let mut written: u64 = 0;
+    let mut oversized: Option<u64> = None;
     on_progress(DownloadProgress {
         received: 0,
         total: if total > 0 { Some(total) } else { None },
@@ -170,8 +171,18 @@ pub async fn download_to_local_media_bounded(
             if cancel.load(Ordering::Relaxed) {
                 return Err(TransportFailure::Network("cancelado".into()));
             }
+            let next = written.saturating_add(chunk.len() as u64);
+            // A live stream without Content-Length has total == 0: the limit
+            // must still be enforced while writing instead of trusting the
+            // advertised size.
+            if next > max_item_bytes {
+                oversized = Some(next);
+                return Err(TransportFailure::Network(
+                    "límite de tamaño por item excedido".into(),
+                ));
+            }
             part.append(chunk)?;
-            written += chunk.len() as u64;
+            written = next;
             Ok(())
         })
         .await;
@@ -186,6 +197,12 @@ pub async fn download_to_local_media_bounded(
             cleanup(&part_path);
             if cancel.load(Ordering::Relaxed) {
                 return Err(DownloadError::Cancelled);
+            }
+            if let Some(size) = oversized {
+                return Err(DownloadError::TooLarge {
+                    size,
+                    max: max_item_bytes,
+                });
             }
             return Err(DownloadError::Transport(
                 "la descarga se interrumpió".into(),
@@ -491,6 +508,41 @@ mod tests {
             std::fs::read_dir(dir.path()).unwrap().count(),
             0,
             "no se escribe nada antes de rechazar"
+        );
+    }
+
+    /// Un stream sin longitud declarada (radio en directo) también se corta al
+    /// exceder el límite, sin dejar `.part` ni archivo final.
+    #[tokio::test]
+    async fn live_stream_without_length_is_bounded_while_writing() {
+        let server = crate::media::transport::fake_server::FakeServer::start(
+            crate::media::transport::fake_server::Scenario::LiveNoLength(std::sync::Arc::new(
+                vec![9u8; 40_000],
+            )),
+        )
+        .await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let error = download_to_local_media_bounded(
+            &server.url(),
+            Vec::new(),
+            "youtube",
+            "live",
+            dir.path(),
+            &cancel,
+            1024,
+            |_| {},
+        )
+        .await
+        .expect_err("un stream sin total no puede saltarse el límite");
+        assert!(
+            matches!(error, DownloadError::TooLarge { max: 1024, .. }),
+            "error inesperado: {error:?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "no queda ni .part ni archivo final"
         );
     }
 

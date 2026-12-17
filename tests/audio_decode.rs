@@ -185,6 +185,25 @@ fn adts_multi_block_packet_realigns() {
 }
 
 #[test]
+fn adts_in_band_pce_profile_other_than_lc_still_decodes() {
+    // pce.aac's first raw_data_block starts with ID_PCE; payload byte 1
+    // carries profile=01 (LC) and samplingFrequencyIndex=0100 (44.1 kHz).
+    // Clear the profile's low bit (MSB of that byte) so the PCE declares
+    // profile 00 (Main) while the sample rate stays 44.1 kHz: the decoder
+    // must still treat the stream as AAC-LC.
+    let mut data =
+        std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/pce.aac"))
+            .unwrap();
+    assert_eq!(data[8], 0xa0);
+    data[8] = 0x20;
+
+    let decoded = decode_bytes(&data);
+    assert_eq!(decoded.spec.channels.count(), 2);
+    assert_eq!(decoded.spec.rate, 44_100);
+    assert!(decoded.frames >= 44_100);
+}
+
+#[test]
 fn adts_crc_and_mpeg2_headers_decode() {
     let frames = source_frames();
     let first = &frames[0];

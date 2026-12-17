@@ -287,9 +287,11 @@ impl YoutubeProvider {
 
     /// Verifies a candidate and preserves WHY it was rejected.
     ///
-    /// <p>A 403 is the anti-bot/IP-ban signal, not a generic dead URL. Returning
-    /// the category lets the caller stop the round instead of probing every
-    /// candidate again and turning one block into a 20-second timeout.
+    /// <p>A 403 on the FIRST probe is the anti-bot/IP-ban signal. A 403 on a
+    /// later range after the initial 206 is different: the URL already proved
+    /// it serves this file, so rejecting the prefix/tail means this particular
+    /// URL is positionally restricted. Classifying it as `StreamRestricted`
+    /// keeps a per-URL cap from tripping the provider-wide circuit breaker.
     async fn stream_check(&self, url: &str) -> Result<(), CategorizedFail> {
         let first = self
             .range_probe(url, 0, 1023)
@@ -307,7 +309,7 @@ impl YoutubeProvider {
             return if probe.status == 206 {
                 Ok(())
             } else {
-                Err(CategorizedFail::from_status(
+                Err(CategorizedFail::from_range_status(
                     probe.status,
                     "sonda de respaldo",
                 ))
@@ -321,7 +323,7 @@ impl YoutubeProvider {
                 .await
                 .map_err(CategorizedFail::from_reqwest)?;
             if !matches!(probe.status, 206 | 416) {
-                return Err(CategorizedFail::from_status(
+                return Err(CategorizedFail::from_range_status(
                     probe.status,
                     "sonda de prefijo",
                 ));
@@ -337,7 +339,10 @@ impl YoutubeProvider {
                 .await
                 .map_err(CategorizedFail::from_reqwest)?;
             if probe.status != 206 {
-                return Err(CategorizedFail::from_status(probe.status, "sonda de cola"));
+                return Err(CategorizedFail::from_range_status(
+                    probe.status,
+                    "sonda de cola",
+                ));
             }
         }
         Ok(())
@@ -378,20 +383,26 @@ impl YoutubeProvider {
     /// URL muerta (caducada o bloqueada) se descarta y el siguiente intento cae
     /// a la resolución completa, que rota visitor_data/cliente.
     async fn cached_stream(&self, video_id: &str) -> Option<String> {
-        let mut cache = self.stream_cache.lock().await;
-        let entry = match cache.get(video_id) {
-            Some(e) if e.expires_at >= Instant::now() => e,
-            _ => {
-                cache.remove(video_id);
-                return None;
+        let url = {
+            let mut cache = self.stream_cache.lock().await;
+            match cache.get(video_id) {
+                Some(e) if e.expires_at >= Instant::now() => e.url.clone(),
+                _ => {
+                    cache.remove(video_id);
+                    return None;
+                }
             }
         };
-        if self.stream_url_ok(&entry.url).await {
-            Some(entry.url.clone())
-        } else {
-            cache.remove(video_id);
-            None
+        if self.stream_url_ok(&url).await {
+            return Some(url);
         }
+        // Drop the entry only if it is still the URL that failed: a concurrent
+        // resolution may have stored a fresh one while we were probing.
+        let mut cache = self.stream_cache.lock().await;
+        if cache.get(video_id).is_some_and(|e| e.url == url) {
+            cache.remove(video_id);
+        }
+        None
     }
 
     /// Resuelve el stream de `video_id` en segundo plano y comparte el
@@ -495,9 +506,8 @@ impl YoutubeProvider {
         let order: [ClientType; 2] = [ClientType::Visionos, second];
 
         let is_mp4 = |s: &rustypipe::model::AudioStream| {
-            s.url.contains("mime=audio%2Fmp4")
-                || s.url.contains("mime=audio/mp4")
-                || s.url.contains("mime%3Daudio%2Fmp4")
+            matches!(s.format, rustypipe::model::AudioFormat::M4a)
+                || matches!(s.codec, rustypipe::model::AudioCodec::Mp4a)
         };
         let score = |s: &rustypipe::model::AudioStream| {
             let stereo = s.channels.is_none_or(|channels| channels <= 2);
@@ -583,13 +593,10 @@ impl YoutubeProvider {
 
             if candidates.is_empty() {
                 if let Some(fail) = first_fail.clone() {
-                    // Anti-bot, auth, rate limit and "no audio" do not improve by
-                    // asking the same IP again; only transient network failures
-                    // deserve the second round.
-                    if !matches!(
-                        fail.category,
-                        FailureCategory::Timeout | FailureCategory::NetworkFailure
-                    ) {
+                    // A provider-wide block or rate limit does not improve by
+                    // asking again with a new visitor_data; a restricted URL
+                    // or a transient network error can.
+                    if !retry_after_failed_round(fail.category) {
                         return Err(fail);
                     }
                     if attempt + 1 >= RESOLVE_ATTEMPTS {
@@ -650,10 +657,7 @@ impl YoutubeProvider {
                 return Ok(Some(url));
             }
             if let Some(fail) = verify_fail.or(first_fail) {
-                if !matches!(
-                    fail.category,
-                    FailureCategory::Timeout | FailureCategory::NetworkFailure
-                ) {
+                if !retry_after_failed_round(fail.category) {
                     return Err(fail);
                 }
                 if attempt + 1 >= RESOLVE_ATTEMPTS {
@@ -670,6 +674,20 @@ impl Default for YoutubeProvider {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Whether a failed resolution round is worth retrying with a fresh
+/// visitor_data. Positional restrictions are per-URL (another player context
+/// can produce an uncapped URL); network failures are transient. Auth/rate
+/// limits are provider-wide signals and retrying them immediately would feed
+/// the anti-bot block.
+fn retry_after_failed_round(category: FailureCategory) -> bool {
+    matches!(
+        category,
+        FailureCategory::Timeout
+            | FailureCategory::NetworkFailure
+            | FailureCategory::StreamRestricted
+    )
 }
 
 /// Mapea un error de rustypipe a [`ProviderError`] (ruta de CATÁLOGO: aquí la
@@ -765,6 +783,21 @@ impl CategorizedFail {
     fn from_status(status: u16, operation: &str) -> Self {
         Self {
             category: classify_http_status(status),
+            message: format!("{operation}: HTTP {status}"),
+        }
+    }
+
+    /// Status of a probe made AFTER the initial range succeeded. A 403 there
+    /// means this URL stops serving beyond a boundary, not that the provider
+    /// requires authentication or that the IP is banned.
+    fn from_range_status(status: u16, operation: &str) -> Self {
+        let category = if status == 403 {
+            FailureCategory::StreamRestricted
+        } else {
+            classify_http_status(status)
+        };
+        Self {
+            category,
             message: format!("{operation}: HTTP {status}"),
         }
     }
@@ -1199,6 +1232,51 @@ mod tests {
         .await;
 
         assert!(!provider.stream_url_ok(&server.url()).await);
+    }
+
+    #[tokio::test]
+    async fn capped_tail_is_classified_as_stream_restricted() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = test_provider(&dir);
+        let server = FakeServer::start(Scenario::ForbiddenBeyond {
+            data: Arc::new(vec![7; 1200 * 1024]),
+            threshold: 1_114_112,
+        })
+        .await;
+
+        let fail = provider
+            .stream_check(&server.url())
+            .await
+            .expect_err("tail 403 should reject the URL");
+        assert_eq!(fail.category, FailureCategory::StreamRestricted);
+        assert!(fail.message.contains("sonda de cola"));
+        assert!(fail.message.contains("403"));
+    }
+
+    #[tokio::test]
+    async fn initial_403_is_classified_as_authentication_required() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = test_provider(&dir);
+        let server = FakeServer::start(Scenario::AlwaysForbidden).await;
+
+        let fail = provider
+            .stream_check(&server.url())
+            .await
+            .expect_err("initial 403 should reject the URL");
+        assert_eq!(fail.category, FailureCategory::AuthenticationRequired);
+        assert!(fail.message.contains("sonda inicial"));
+    }
+
+    #[test]
+    fn resolution_retries_restricted_urls_but_not_provider_blocks() {
+        assert!(retry_after_failed_round(FailureCategory::StreamRestricted));
+        assert!(retry_after_failed_round(FailureCategory::NetworkFailure));
+        assert!(retry_after_failed_round(FailureCategory::Timeout));
+        assert!(!retry_after_failed_round(
+            FailureCategory::AuthenticationRequired
+        ));
+        assert!(!retry_after_failed_round(FailureCategory::RateLimited));
+        assert!(!retry_after_failed_round(FailureCategory::Unsupported));
     }
 
     /// Un archivo que termina antes del techo no toca la región capada y debe

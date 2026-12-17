@@ -290,6 +290,43 @@ impl RustyPipeQuery {
     }
 }
 
+/// Normalizes a word from YouTube's unstructured playability messages:
+/// lowercase and without leading/trailing punctuation (keeping `/` and `-`
+/// inside keywords such as `VPN/Proxy` and `members-only`).
+fn normalize_reason_word(word: &str) -> String {
+    word.trim_matches(|c: char| !c.is_alphanumeric() && c != '/' && c != '-')
+        .to_ascii_lowercase()
+}
+
+fn classify_unplayable_reason(msg: &str) -> Option<UnavailabilityReason> {
+    use UnavailabilityReason::*;
+    msg.split_whitespace().find_map(|word| {
+        match normalize_reason_word(word).as_str() {
+            "payment" => Some(Paid),
+            "premium" => Some(Premium),
+            "members-only" => Some(MembersOnly),
+            "country" => Some(Geoblocked),
+            "version" | "websites" => Some(UnsupportedClient),
+            "bot" => Some(IpBan),
+            "vpn/proxy" => Some(VpnBan),
+            "later" => Some(TryAgain),
+            _ => None,
+        }
+    })
+}
+
+fn classify_login_required_reason(msg: &str) -> Option<UnavailabilityReason> {
+    use UnavailabilityReason::*;
+    msg.split_whitespace().find_map(|word| {
+        match normalize_reason_word(word).as_str() {
+            "age" | "inappropriate" => Some(AgeRestricted),
+            "private" => Some(Private),
+            "bot" => Some(IpBan),
+            _ => None,
+        }
+    })
+}
+
 impl MapResponse<VideoPlayer> for response::Player {
     fn map_response(
         self,
@@ -315,19 +352,7 @@ impl MapResponse<VideoPlayer> for response::Player {
                 let reason = if error_screen.player_captcha_view_model.is_some() {
                     UnavailabilityReason::Captcha
                 } else {
-                    msg.split_whitespace()
-                        .find_map(|word| match word {
-                            "payment" => Some(UnavailabilityReason::Paid),
-                            "Premium" => Some(UnavailabilityReason::Premium),
-                            "members-only" => Some(UnavailabilityReason::MembersOnly),
-                            "country" => Some(UnavailabilityReason::Geoblocked),
-                            "version" | "websites" => Some(UnavailabilityReason::UnsupportedClient),
-                            "bot" => Some(UnavailabilityReason::IpBan),
-                            "VPN/Proxy" => Some(UnavailabilityReason::VpnBan),
-                            "later." => Some(UnavailabilityReason::TryAgain),
-                            _ => None,
-                        })
-                        .unwrap_or_default()
+                    classify_unplayable_reason(&msg).unwrap_or_default()
                 };
                 return Err(ExtractionError::Unavailable { reason, msg });
             }
@@ -343,15 +368,8 @@ impl MapResponse<VideoPlayer> for response::Player {
                 // reason (age restriction): "Sign in to confirm your age"
                 // or: "This video may be inappropriate for some users."
                 // reason (private): "This video is private"
-                let reason = msg
-                    .split_whitespace()
-                    .find_map(|word| match word {
-                        "age" | "inappropriate" => Some(UnavailabilityReason::AgeRestricted),
-                        "private" => Some(UnavailabilityReason::Private),
-                        "bot" => Some(UnavailabilityReason::IpBan),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
+                let reason =
+                    classify_login_required_reason(&msg).unwrap_or_default();
                 return Err(ExtractionError::Unavailable { reason, msg });
             }
             response::player::PlayabilityStatus::LiveStreamOffline { reason } => {
@@ -973,6 +991,47 @@ mod tests {
         sts: "19201".to_owned(),
     }
     });
+
+    #[test]
+    fn playability_reason_words_ignore_punctuation_and_case() {
+        assert_eq!(
+            classify_unplayable_reason(
+                "Sign in to confirm you're not a bot. - Sign in to confirm you're not a bot."
+            ),
+            Some(UnavailabilityReason::IpBan)
+        );
+        assert_eq!(
+            classify_unplayable_reason("This content is only available in your country."),
+            Some(UnavailabilityReason::Geoblocked)
+        );
+        assert_eq!(
+            classify_unplayable_reason("Please try again later."),
+            Some(UnavailabilityReason::TryAgain)
+        );
+        assert_eq!(
+            classify_unplayable_reason("This video is unavailable (VPN/Proxy detected)."),
+            Some(UnavailabilityReason::VpnBan)
+        );
+        assert_eq!(
+            classify_unplayable_reason("This video requires Premium membership."),
+            Some(UnavailabilityReason::Premium)
+        );
+
+        assert_eq!(
+            classify_login_required_reason(
+                "Sign in to confirm you're not a bot. This helps protect our community."
+            ),
+            Some(UnavailabilityReason::IpBan)
+        );
+        assert_eq!(
+            classify_login_required_reason("Sign in to confirm your age."),
+            Some(UnavailabilityReason::AgeRestricted)
+        );
+        assert_eq!(
+            classify_login_required_reason("This video is private."),
+            Some(UnavailabilityReason::Private)
+        );
+    }
 
     #[rstest]
     #[case::desktop(ClientType::Desktop)]

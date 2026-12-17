@@ -318,10 +318,10 @@ impl AacDecoder {
     /// the point where the output layout (and therefore the audio buffer)
     /// becomes known.
     fn apply_program_config(&mut self, pce: ProgramConfig) -> Result<()> {
-        if pce.object_type != M4AType::Lc {
-            return unsupported_error("aac: pce object type");
-        }
-
+        // The core object type is already fixed by the ASC (or taken as LC for
+        // ADTS, whose profile field is not consulted). Some encoders write a
+        // PCE profile other than LC even though the streams are AAC-LC, so
+        // the PCE is used only for the channel layout.
         if self.m4ainfo.channels == 0 {
             let Some(layout) = map_channels(pce.channels as u32) else {
                 return unsupported_error("aac: pce channel layout");
